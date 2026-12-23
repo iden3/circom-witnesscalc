@@ -1123,11 +1123,15 @@ fn process_instruction<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                     }
 
                     for (var_idx, assign) in var_assigns {
-                        let prev = cmp.vars[var_idx].as_ref().unwrap_or_else(|| panic!(
+                        // The value the variable had before the branch is
+                        // needed only for a side that does not assign it.
+                        // `var x = cond ? a : b;` assigns it on both sides
+                        // and there is no value before.
+                        let prev = || cmp.vars[var_idx].clone().unwrap_or_else(|| panic!(
                             "variable #{} is not set before ternary operation: {}",
-                            var_idx, call_stack.join(" -> "))).clone();
-                        let if_var = assign.if_value.unwrap_or(prev.clone());
-                        let else_var = assign.else_value.unwrap_or(prev.clone());
+                            var_idx, call_stack.join(" -> ")));
+                        let if_var = assign.if_value.unwrap_or_else(prev);
+                        let else_var = assign.else_value.unwrap_or_else(prev);
                         let if_node_idx = node_from_var(&if_var, ctx.nodes);
                         let else_node_idx = node_from_var(&else_var, ctx.nodes);
                         let new_var = if if_node_idx == else_node_idx {
