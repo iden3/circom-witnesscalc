@@ -122,10 +122,13 @@ Pass `-P <prime>` to build and check the circuits over another field:
 ```
 
 For every circuit the witness is compared byte by byte with the one produced by
-Circom's WASM generator for the same prime, and checked against the R1CS.
-The ptau file that the script downloads by default is for `bn128`, so the
-groth16 setup, prove and verify steps are skipped for other primes unless you
-pass a ptau file for that curve with `-p`.
+Circom's WASM generator for the same prime.
+For `bn128` and `bls12381` it is also checked against the R1CS, and the script
+runs the groth16 setup, prove and verify steps with the ptau file of that
+curve, which it downloads from the list in the
+[snarkjs README](https://github.com/iden3/snarkjs#7-prepare-phase-2) unless you
+pass one with `-p`. snarkjs has no curve for `goldilocks` and `grumpkin`, so
+for them only the comparison is done.
 
 Circuits that only make sense over `bn128` are skipped for a prime if they are
 tagged with `!<prime>`, for example `//witnesscalc:enabled !bls12381`.

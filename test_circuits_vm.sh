@@ -7,7 +7,8 @@ source "${script_dir}/check_witnesscalc.sh"
 
 VM_TAG="vm"
 
-ptau_url="https://storage.googleapis.com/zkevm/ptau/powersOfTau28_hez_final_18.ptau"
+# From the list in the README of snarkjs (https://github.com/iden3/snarkjs#7-prepare-phase-2)
+ptau_url="https://circom.info/powersOfTau28_hez_final_18.ptau"
 
 required_commands=(circom snarkjs curl cargo node cmp)
 
@@ -74,7 +75,8 @@ shift $((OPTIND - 1))
 
 if [ ! -f "$ptau_path" ]; then
 	echo "Downloading $ptau_url to $ptau_path"
-	curl -L "$ptau_url" -o "$ptau_path"
+	# --fail: an error page must not be saved as the ptau file
+	curl -L --fail "$ptau_url" -o "$ptau_path"
 fi
 
 if [ ${#library_paths[@]} -eq 0 ]; then

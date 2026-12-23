@@ -5,7 +5,16 @@ set -eu
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${script_dir}/check_witnesscalc.sh"
 
-ptau_url="https://storage.googleapis.com/zkevm/ptau/powersOfTau28_hez_final_18.ptau"
+# The powers of tau file for the groth16 steps: the 2^18 file of the ceremony
+# of the curve whose scalar field is the prime, from the list in the README of
+# snarkjs (https://github.com/iden3/snarkjs#7-prepare-phase-2).
+# Prints nothing for a prime that is not the scalar field of a curve of snarkjs.
+default_ptau_url() {
+	case "$1" in
+	bn128) echo "https://circom.info/powersOfTau28_hez_final_18.ptau" ;;
+	bls12381) echo "https://circom.info/pot28_bls12381_0008_prepared_18.ptau" ;;
+	esac
+}
 
 required_commands=(circom curl cargo node cmp)
 
@@ -35,19 +44,18 @@ if [ ! -d "$workdir" ]; then
 	mkdir "$workdir"
 fi
 
-ptau_path="${workdir}/$(basename $ptau_url)"
-
 print_usage() {
 	echo "Usage: $0 [-p <ptau_file_path>] [-P <prime>] [-b <build_circuit_path>] [-t <tag>] [-h] [-l <inlcude_path>] [-i <inputs_path>] [file1 ...]"
 	echo
 	echo "Options:"
 	echo "  -p <ptau_file_path>    Path to ptau file (if provided multiple times, last one is used)"
-	echo "                         If omitted, the default file will be downloaded from:"
-	echo "                         ${ptau_url}"
+	echo "                         If omitted, the default file for the prime will be downloaded from:"
+	echo "                         bn128:    $(default_ptau_url bn128)"
+	echo "                         bls12381: $(default_ptau_url bls12381)"
 	echo "  -P <prime>             Prime field to test: bn128 (default), bls12381, goldilocks or grumpkin."
 	echo "                         The witness is always compared with the one from circom's wasm generator."
-	echo "                         The default ptau file is for bn128, so for any other prime the groth16"
-	echo "                         steps run only if a ptau file for that curve is given with -p."
+	echo "                         snarkjs has no curve for goldilocks and grumpkin: for them the check"
+	echo "                         against the R1CS and the groth16 steps are skipped."
 	echo "                         A circuit takes its inputs from <circuit>_inputs_<prime>.json if that"
 	echo "                         file exists, and from <circuit>_inputs.json otherwise"
 	echo "  -b <build_circuit>     Path to build-circuit binary (default: target/release/build-circuit)"
@@ -66,6 +74,7 @@ print_usage() {
 }
 
 declare -a library_paths=()
+ptau_path=""
 build_circuit_path=""
 custom_inputs_path=""
 prime="bn128"
@@ -129,27 +138,30 @@ if [ -z "$TEST_TAG" ]; then
 	exit 1
 fi
 
-# The ptau file that is downloaded by default comes from a bn128 ceremony and
-# cannot be used with another curve. For any other prime the groth16 steps run
-# only if a ptau file for that curve was passed with -p.
-run_groth16=1
 declare -a build_circuit_prime_args=()
 declare -a circom_prime_args=()
 if [ "$prime" != "bn128" ]; then
 	build_circuit_prime_args=("-p" "$prime")
 	circom_prime_args=("--prime" "$prime")
-	if [ "$ptau_given" -eq 0 ]; then
-		run_groth16=0
-		echo -e "${YELLOW}No ptau file given for ${prime}: witnesses will be checked, groth16 steps skipped${NC}"
-	elif [ ! -f "$ptau_path" ]; then
-		echo -e "${RED}ptau file for ${prime} not found at $ptau_path${NC}"
-		exit 1
-	fi
 fi
 
-if [ "$run_groth16" -eq 1 ] && [ ! -f "$ptau_path" ]; then
+# snarkjs checks a witness against the R1CS, and runs groth16, only on the
+# curves it knows: bn128 and bls12381, the primes that have a ptau file. For
+# any other prime the witness is only compared with the one from circom's wasm
+# generator.
+ptau_url="$(default_ptau_url "$prime")"
+use_snarkjs=1
+if [ -z "$ptau_url" ]; then
+	use_snarkjs=0
+	echo -e "${YELLOW}snarkjs has no curve for ${prime}: witnesses will only be compared with the ones from circom's wasm generator${NC}"
+elif [ "$ptau_given" -eq 0 ]; then
+	ptau_path="${workdir}/$(basename "$ptau_url")"
+fi
+
+if [ "$use_snarkjs" -eq 1 ] && [ ! -f "$ptau_path" ]; then
 	echo "Downloading $ptau_url to $ptau_path"
-	curl -L "$ptau_url" -o "$ptau_path"
+	# --fail: an error page must not be saved as the ptau file
+	curl -L --fail "$ptau_url" -o "$ptau_path"
 fi
 
 if [ ${#library_paths[@]} -eq 0 ]; then
@@ -222,14 +234,16 @@ function test_circuit() {
 	$SNARKJS wej "${witness_path}" "${witness_path}.json"
 	$SNARKJS wej "${witness_path}2" "${witness_path}2.json"
 
-	$SNARKJS wtns check "${r1cs_path}" "${witness_path}"
-	$SNARKJS wtns check "${r1cs_path}" "${witness_path}2"
+	if [ "$use_snarkjs" -eq 1 ]; then
+		$SNARKJS wtns check "${r1cs_path}" "${witness_path}"
+		$SNARKJS wtns check "${r1cs_path}" "${witness_path}2"
+	fi
 	if ! cmp -s "${witness_path}" "${witness_path}2"; then
 		echo -e "${RED}Witnesses do not match${NC}"
 		exit 1
 	fi
 
-	if [ "$run_groth16" -eq 0 ]; then
+	if [ "$use_snarkjs" -eq 0 ]; then
 		echo -e "${GREEN}Witness matches the circom wasm witness (${prime})${NC}"
 		popd >/dev/null
 		return
