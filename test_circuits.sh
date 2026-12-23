@@ -47,7 +47,9 @@ print_usage() {
 	echo "  -P <prime>             Prime field to test: bn128 (default), bls12381, goldilocks or grumpkin."
 	echo "                         The witness is always compared with the one from circom's wasm generator."
 	echo "                         The default ptau file is for bn128, so for any other prime the groth16"
-	echo "                         steps run only if a ptau file for that curve is given with -p"
+	echo "                         steps run only if a ptau file for that curve is given with -p."
+	echo "                         A circuit takes its inputs from <circuit>_inputs_<prime>.json if that"
+	echo "                         file exists, and from <circuit>_inputs.json otherwise"
 	echo "  -b <build_circuit>     Path to build-circuit binary (default: target/release/build-circuit)"
 	echo "  -t <tag>               Test tag for filtering circuits (default: graph)"
 	echo "  -l <include_path>      Path to include directory. Can be specified multiple times"
@@ -182,7 +184,12 @@ function test_circuit() {
 	if [ -n "$custom_inputs" ]; then
 		inputs_path="$custom_inputs"
 	else
-		inputs_path="$(dirname "$circuit_path")/${circuit_name}_inputs.json"
+		# Inputs that are valid for one prime only (a point of the curve embedded
+		# in that field, a signature...) are in <circuit>_inputs_<prime>.json.
+		inputs_path="$(dirname "$circuit_path")/${circuit_name}_inputs_${prime}.json"
+		if [ ! -f "$inputs_path" ]; then
+			inputs_path="$(dirname "$circuit_path")/${circuit_name}_inputs.json"
+		fi
 	fi
 	pwd
 	if [ ! -f "$inputs_path" ]; then

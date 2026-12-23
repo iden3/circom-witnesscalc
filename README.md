@@ -68,9 +68,11 @@ The prime is stored in the graph file, so `calc-witness` needs no extra option.
 The resulting `.wtns` file is over the same field and can be used with a
 `.zkey` generated for that curve.
 
-Note that a circuit is not automatically meaningful over another field. Many
-`circomlib` templates (Baby Jubjub, EdDSA, Poseidon and MiMC constants,
-`AliasCheck`, `Sign`, …) are written for `bn128`.
+Note that a circuit is not automatically meaningful over another field. In
+`circomlib` 2.0.5 the templates that depend on the field or on a curve (Baby
+Jubjub, EdDSA, Poseidon and MiMC constants, `AliasCheck`, `Sign`, …) are written
+for `bn128`: over another field they need a version of the library that
+supports it.
 
 To build on Ubuntu you need to install `clang-19` and `protobuf-compiler` packages.
 
@@ -127,6 +129,16 @@ pass a ptau file for that curve with `-p`.
 
 Circuits that only make sense over `bn128` are skipped for a prime if they are
 tagged with `!<prime>`, for example `//witnesscalc:enabled !bls12381`.
+
+Inputs that are valid for one prime only, such as a point of the curve embedded
+in that field or a signature, go in `<circuit>_inputs_<prime>.json`. The script
+uses that file if it exists and `<circuit>_inputs.json` otherwise.
+
+`test_deps/circomlib` is circomlib 2.0.5, where everything that depends on a
+curve (Baby Jubjub, EdDSA, the Poseidon constants) is for `bn128`. The circuits
+that test those templates over another field use `test_deps/circomlib-bls12381`,
+a version of circomlib that takes the curve from the prime Circom compiles for:
+Baby Jubjub for `bn128` and Jubjub for `bls12381`.
 
 ### Testing backward compatibility with graph_v1
 
