@@ -76,3 +76,36 @@ function circuit_is_enabled() {
 
 	return 0
 }
+
+# Return 0 if the circuit file passed as $1 is explicitly excluded for the tag
+# $2, that is, its `//\s*witnesscalc:enabled <tags>` line carries `!tag`.
+# Unlike circuit_is_enabled, inclusion tags are ignored. This is for tags that
+# are independent of the vm type, such as the prime field: a circuit that is
+# enabled only for `vm2` still runs with every prime, unless it is excluded
+# from one.
+# Examples.
+#  //witnesscalc:enabled !bls12381         -> excluded for bls12381
+#  //witnesscalc:enabled !graph !bls12381  -> excluded for bls12381
+#  //witnesscalc:enabled vm2               -> not excluded for bls12381
+function circuit_is_excluded() {
+	local file="$1"
+	local tag="$2"
+
+	local directive
+	directive=$(grep -m1 '^\s*//\s*witnesscalc:enabled' "$file" | tr -d '\r' || true)
+
+	if [ -z "$directive" ]; then
+		return 1
+	fi
+
+	local tags="${directive#*witnesscalc:enabled}"
+
+	local t
+	for t in $tags; do
+		if [ "$t" = "!${tag}" ]; then
+			return 0
+		fi
+	done
+
+	return 1
+}

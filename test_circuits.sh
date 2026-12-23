@@ -38,12 +38,16 @@ fi
 ptau_path="${workdir}/$(basename $ptau_url)"
 
 print_usage() {
-	echo "Usage: $0 [-p <ptau_file_path>] [-b <build_circuit_path>] [-t <tag>] [-h] [-l <inlcude_path>] [-i <inputs_path>] [file1 ...]"
+	echo "Usage: $0 [-p <ptau_file_path>] [-P <prime>] [-b <build_circuit_path>] [-t <tag>] [-h] [-l <inlcude_path>] [-i <inputs_path>] [file1 ...]"
 	echo
 	echo "Options:"
 	echo "  -p <ptau_file_path>    Path to ptau file (if provided multiple times, last one is used)"
 	echo "                         If omitted, the default file will be downloaded from:"
 	echo "                         ${ptau_url}"
+	echo "  -P <prime>             Prime field to test: bn128 (default), bls12381, goldilocks or grumpkin."
+	echo "                         The witness is always compared with the one from circom's wasm generator."
+	echo "                         The default ptau file is for bn128, so for any other prime the groth16"
+	echo "                         steps run only if a ptau file for that curve is given with -p"
 	echo "  -b <build_circuit>     Path to build-circuit binary (default: target/release/build-circuit)"
 	echo "  -t <tag>               Test tag for filtering circuits (default: graph)"
 	echo "  -l <include_path>      Path to include directory. Can be specified multiple times"
@@ -56,13 +60,16 @@ print_usage() {
 	echo "Examples:"
 	echo "  $0 test_circuits/circuit1.circom"
 	echo "  $0 -i custom_inputs.json test_circuits/circuit1.circom"
+	echo "  $0 -P bls12381"
 }
 
 declare -a library_paths=()
 build_circuit_path=""
 custom_inputs_path=""
+prime="bn128"
+ptau_given=0
 
-while getopts ":p:l:b:t:i:h" opt; do
+while getopts ":p:P:l:b:t:i:h" opt; do
 	case $opt in
 	h)
 		print_usage
@@ -70,6 +77,10 @@ while getopts ":p:l:b:t:i:h" opt; do
 		;;
 	p)
 		ptau_path="$OPTARG"
+		ptau_given=1
+		;;
+	P)
+		prime="$OPTARG"
 		;;
 	b)
 		build_circuit_path="$OPTARG"
@@ -116,7 +127,25 @@ if [ -z "$TEST_TAG" ]; then
 	exit 1
 fi
 
-if [ ! -f "$ptau_path" ]; then
+# The ptau file that is downloaded by default comes from a bn128 ceremony and
+# cannot be used with another curve. For any other prime the groth16 steps run
+# only if a ptau file for that curve was passed with -p.
+run_groth16=1
+declare -a build_circuit_prime_args=()
+declare -a circom_prime_args=()
+if [ "$prime" != "bn128" ]; then
+	build_circuit_prime_args=("-p" "$prime")
+	circom_prime_args=("--prime" "$prime")
+	if [ "$ptau_given" -eq 0 ]; then
+		run_groth16=0
+		echo -e "${YELLOW}No ptau file given for ${prime}: witnesses will be checked, groth16 steps skipped${NC}"
+	elif [ ! -f "$ptau_path" ]; then
+		echo -e "${RED}ptau file for ${prime} not found at $ptau_path${NC}"
+		exit 1
+	fi
+fi
+
+if [ "$run_groth16" -eq 1 ] && [ ! -f "$ptau_path" ]; then
 	echo "Downloading $ptau_url to $ptau_path"
 	curl -L "$ptau_url" -o "$ptau_path"
 fi
@@ -168,7 +197,7 @@ function test_circuit() {
 
 	# run commands from the project directory
 	pushd "${script_dir}" >/dev/null
-	time "$build_circuit_path" "$circuit_path" "$circuit_graph_path" "${include_args[@]}"
+	time "$build_circuit_path" "$circuit_path" "$circuit_graph_path" "${include_args[@]}" ${build_circuit_prime_args[@]+"${build_circuit_prime_args[@]}"}
 	time target/release/calc-witness "$circuit_graph_path" "$inputs_path" "$witness_path"
 	popd >/dev/null
 
@@ -176,7 +205,7 @@ function test_circuit() {
 	pushd "$workdir" >/dev/null
 
 	#	circom "${include_args[@]}" --prime grumpkin --r1cs --wasm "$circuit_path"
-	time circom "${include_args[@]}" --O2 --sym --r1cs --wasm "$circuit_path"
+	time circom "${include_args[@]}" ${circom_prime_args[@]+"${circom_prime_args[@]}"} --O2 --sym --r1cs --wasm "$circuit_path"
 	local r1cs_md5
 	r1cs_md5=$(openssl dgst -hex -md5 "${r1cs_path}" | awk '{print $2}')
 	local zkey_path="${circuit_name}_${r1cs_md5}_final.zkey"
@@ -191,6 +220,12 @@ function test_circuit() {
 	if ! cmp -s "${witness_path}" "${witness_path}2"; then
 		echo -e "${RED}Witnesses do not match${NC}"
 		exit 1
+	fi
+
+	if [ "$run_groth16" -eq 0 ]; then
+		echo -e "${GREEN}Witness matches the circom wasm witness (${prime})${NC}"
+		popd >/dev/null
+		return
 	fi
 
 	if [ ! -f "$zkey_path" ]; then
@@ -227,6 +262,11 @@ else
 
 		if ! circuit_is_enabled "$circuit_path" "${TEST_TAG}"; then
 			echo -e "${YELLOW}Skipped $circuit_path (not enabled for ${TEST_TAG})${NC}"
+			continue
+		fi
+
+		if circuit_is_excluded "$circuit_path" "${prime}"; then
+			echo -e "${YELLOW}Skipped $circuit_path (not enabled for ${prime})${NC}"
 			continue
 		fi
 

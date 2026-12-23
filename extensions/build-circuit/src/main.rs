@@ -18,7 +18,7 @@ use ruint::aliases::U256;
 use type_analysis::check_types::check_types;
 use program_structure::constants::UsefulConstants;
 use circom_witnesscalc::{progress_bar, vm2};
-use circom_witnesscalc::field::{Field, FieldOperations, FieldOps, U254, U64};
+use circom_witnesscalc::field::{Field, FieldOperations, FieldOps, U254, U255, U64};
 use circom_witnesscalc::graph::{Node, Operation, UnoOperation, TresOperation, Nodes, NodeConstErr, NodeIdx, NodesInterface, optimize, MMapNodes, NodesStorage};
 use circom_witnesscalc::storage::serialize_witnesscalc_graph;
 use compiler::hir::very_concrete_program::{BusInstance, FieldInfo};
@@ -2449,7 +2449,7 @@ fn run_template<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 
 enum Prime {
     Bn128,
-    // Bls12381,
+    Bls12381,
     Goldilocks,
     Grumpkin,
     // Pallas,
@@ -2461,6 +2461,7 @@ impl Prime {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Bn128 => "bn128",
+            Self::Bls12381 => "bls12381",
             Self::Goldilocks => "goldilocks",
             Self::Grumpkin => "grumpkin",
         }
@@ -2473,6 +2474,7 @@ impl FromStr for Prime {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             s if s == Self::Bn128.as_str() => Ok(Prime::Bn128),
+            s if s == Self::Bls12381.as_str() => Ok(Prime::Bls12381),
             s if s == Self::Goldilocks.as_str() => Ok(Prime::Goldilocks),
             s if s == Self::Grumpkin.as_str() => Ok(Prime::Grumpkin),
             _ => Err(anyhow!("Invalid prime: {}", s).into()),
@@ -2534,7 +2536,7 @@ fn parse_args() -> Args {
         eprintln!("    -i <inputs_file.json>   Path to the inputs file. If provided, the inputs will be used");
         eprintln!("                            to generate the witness. Otherwise, inputs will be set to 0");
         eprintln!("    -p <prime>              The prime field to use. Valid options are 'bn128' (default),");
-        eprintln!("                            'goldilocks', and 'grumpkin'");
+        eprintln!("                            'bls12381', 'goldilocks', and 'grumpkin'");
         eprintln!("    --r1cs <r1cs_file>      Path to the R1CS file. If provided, the R1CS file will be");
         eprintln!("                            saved along with the generated graph");
         eprintln!("    --O0, --O1, --O2        Optimization level for circom. Default is --O2");
@@ -2771,6 +2773,13 @@ fn main() {
         }
         254 => {
             let prime = <U254 as FieldOps>::from_str(
+                circuit.c_producer.prime.as_str()).unwrap();
+            build_graph(
+                prime, circuit.c_producer.prime_str.as_str(), &circuit, &args,
+                &vcp, args.named_temp, &args.temp_dir)
+        }
+        255 => {
+            let prime = <U255 as FieldOps>::from_str(
                 circuit.c_producer.prime.as_str()).unwrap();
             build_graph(
                 prime, circuit.c_producer.prime_str.as_str(), &circuit, &args,

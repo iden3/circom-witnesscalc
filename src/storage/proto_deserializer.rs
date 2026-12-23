@@ -1,5 +1,5 @@
 use std::io::{Cursor, Error, ErrorKind};
-use crate::field::{FieldOperations, FieldOps, U254, U64};
+use crate::field::{bn254_prime, FieldOperations, FieldOps, U254, U255, U64};
 use crate::graph::{Node, Nodes, NodesInterface, NodesStorage, Operation, TresOperation, UnoOperation, VecNodes};
 use crate::InputSignalsInfo;
 use crate::storage::{deserialize_input_signal_info, read_message, WriteBackReader, WITNESSCALC_GRAPH_MAGIC_002, WITNESSCALC_GRAPH_MAGIC_001};
@@ -38,54 +38,51 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
     let mut br = WriteBackReader::new(r);
     let md: crate::proto::GraphMetadata = read_message(&mut br)?;
 
-    let (prime, curve_name) = if md.prime.is_none() {
-        (
-            U254::from_str(
-                "21888242871839275222246405745257275088548364400416034343698204186575808495617")
-                .unwrap(),
-            "bn128"
-        )
-    } else {
-        (
-            <U254 as FieldOps>::from_le_bytes(
-                md.prime.unwrap().value_le.as_slice())
-                .unwrap(),
-            md.prime_str.as_str()
-        )
+    // Files written before the prime was stored in the metadata are bn128.
+    let (prime_le, curve_name): (Vec<u8>, &str) = match &md.prime {
+        None => (FieldOps::to_le_bytes(&bn254_prime), "bn128"),
+        Some(p) => (p.value_le.clone(), md.prime_str.as_str()),
     };
 
-    let outer_nodes: Box<dyn NodesInterface> = match prime.bit_len() {
+    // The field type is picked by the bit length of the prime. Measure it on
+    // the bytes, before choosing a type: a prime read into a type that is too
+    // narrow for it does not come back as an error. Drop the high zero bytes
+    // first, so the result does not depend on how the prime was padded.
+    let prime_len = prime_le.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    let prime_le = &prime_le[..prime_len];
+    let prime_bits = match prime_le.last() {
+        Some(top) => prime_len * 8 - top.leading_zeros() as usize,
+        None => 0,
+    };
+
+    let invalid_prime = |_| Error::new(
+        ErrorKind::InvalidData,
+        format!("invalid prime {}", curve_name));
+
+    let outer_nodes: Box<dyn NodesInterface> = match prime_bits {
         64 => {
-            let prime = U64::from_le_bytes(
-                &<U254 as FieldOps>::to_le_bytes(&prime))
-                .unwrap();
-            let node_storage = VecNodes::new();
-            let mut nodes = Nodes::new(
-                prime, curve_name, node_storage);
-            for _ in 0..nodes_num {
-                let (msg_len, int_len) = decode_varint_u32(&bytes[idx..])?;
-                idx += int_len;
-                decode_node(&bytes[idx..idx+msg_len as usize], &mut nodes)?;
-                idx += msg_len as usize;
-            }
-            Box::new(nodes)
+            let prime = U64::from_le_bytes(prime_le).map_err(invalid_prime)?;
+            Box::new(decode_nodes(
+                prime, curve_name, bytes, &mut idx, nodes_num)?)
         }
         254 => {
-            let node_storage = VecNodes::new();
-            let mut nodes = Nodes::new(
-                prime, curve_name, node_storage);
-            for _ in 0..nodes_num {
-                let (msg_len, int_len) = decode_varint_u32(&bytes[idx..])?;
-                idx += int_len;
-                decode_node(&bytes[idx..idx+msg_len as usize], &mut nodes)?;
-                idx += msg_len as usize;
-            }
-            Box::new(nodes)
+            let prime = <U254 as FieldOps>::from_le_bytes(prime_le)
+                .map_err(invalid_prime)?;
+            Box::new(decode_nodes(
+                prime, curve_name, bytes, &mut idx, nodes_num)?)
+        }
+        255 => {
+            let prime = <U255 as FieldOps>::from_le_bytes(prime_le)
+                .map_err(invalid_prime)?;
+            Box::new(decode_nodes(
+                prime, curve_name, bytes, &mut idx, nodes_num)?)
         }
         _ => {
             return Err(Error::new(
                 ErrorKind::InvalidData,
-                format!("unknown prime {}", md.prime_str)));
+                format!(
+                    "unsupported prime {}: {} bits",
+                    curve_name, prime_bits)));
         }
     };
 
@@ -108,6 +105,23 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
     };
 
     Ok((outer_nodes, witness_signals, inputs_info))
+}
+
+// Decodes `nodes_num` length-prefixed Node messages starting at `bytes[*idx]`
+// into a new graph over the field defined by `prime`. `idx` is advanced past
+// the decoded nodes.
+fn decode_nodes<T: FieldOps + 'static>(
+    prime: T, curve_name: &str, bytes: &[u8], idx: &mut usize,
+    nodes_num: u64) -> Result<Nodes<T, VecNodes>, Error> {
+
+    let mut nodes = Nodes::new(prime, curve_name, VecNodes::new());
+    for _ in 0..nodes_num {
+        let (msg_len, int_len) = decode_varint_u32(&bytes[*idx..])?;
+        *idx += int_len;
+        decode_node(&bytes[*idx..*idx+msg_len as usize], &mut nodes)?;
+        *idx += msg_len as usize;
+    }
+    Ok(nodes)
 }
 
 #[repr(u8)]
