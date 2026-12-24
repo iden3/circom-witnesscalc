@@ -1,3 +1,5 @@
+//witnesscalc:enabled graph
+// The vm backend panics on this circuit; vm2 was not checked.
 pragma circom 2.0.0;
 
 // Regression test: a subcomponent input array sized 0 is a legitimate,

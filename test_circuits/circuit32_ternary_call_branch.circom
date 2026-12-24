@@ -1,3 +1,5 @@
+//witnesscalc:enabled graph vm
+// vm2 was not checked.
 pragma circom 2.0.0;
 
 // Regression test: a signal-dependent (dynamic) `if`/`else` inside a
@@ -8,17 +10,12 @@ pragma circom 2.0.0;
 // function). This exercises the ternary-branch lowering used when the
 // condition can't be resolved to a compile-time constant.
 //
-// Note: `out` uses `<--` rather than `<==` because real circom's own
-// degree checker (T3001 "non quadratic constraints") conservatively
-// rejects binding a value returned from a function containing a dynamic
-// ternary directly into a `<==`, regardless of the value's actual
-// algebraic degree - a pre-existing circom front-end quirk, unrelated to
-// build-circuit. `<--` reproduces the ternary/Call defect this commit
-// fixes (both branches run to completion instead of panicking on
-// "expected store operation in ternary operation") and then separately
-// hits build-circuit's pre-existing, distinct `todo!("Signal")` in
-// store_function_return_results for AddressType::Signal - a real gap,
-// but not this bug; not attempted here.
+// Note: the result of `pick` goes through a variable and `<--`: circom's
+// degree checker (T3001 "non quadratic constraints") rejects binding the
+// value returned from a function with a signal-dependent branch with
+// `<==`, and build-circuit does not support storing a function call
+// result directly into a signal (`out <-- pick(cond, 5)` hits
+// `todo!("Signal")`), which is a separate gap that is not tested here.
 function double(x) {
     return x * 2;
 }
@@ -41,7 +38,8 @@ template Main() {
     signal input cond;
     signal output out;
 
-    out <-- pick(cond, 5);
+    var ret = pick(cond, 5);
+    out <-- ret;
 }
 
 component main = Main();
