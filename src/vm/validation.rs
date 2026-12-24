@@ -150,6 +150,7 @@ fn validate_instruction_stream(
     constants_len: usize, function_returns: &[usize]) -> Result<(), String> {
 
     let mut ip = 0usize;
+    // Sorted by construction: offsets are pushed in increasing order.
     let mut instruction_starts = Vec::new();
     let mut jump_targets = Vec::new();
     while ip < code.len() {
@@ -320,7 +321,7 @@ fn validate_instruction_stream(
     for (target, op, op_ip) in jump_targets {
         if target == code.len() {
             continue;
-        } else if !instruction_starts.contains(&target) {
+        } else if instruction_starts.binary_search(&target).is_err() {
             return Err(format!(
                 "{} has {:?} at ip {} targeting non-instruction byte {}",
                 owner, op, op_ip, target));
@@ -529,8 +530,9 @@ fn validate_stack_cfg(
                 }
                 continue;
             }
-            let Some(target_idx) = instructions.iter()
-                .position(|candidate| candidate.start == target) else {
+            // Instructions are decoded in increasing order of their start.
+            let Ok(target_idx) = instructions
+                .binary_search_by_key(&target, |candidate| candidate.start) else {
                     return Err(format!(
                         "{} reaches non-instruction byte {} from {:?} at ip {}",
                         owner, target, inst.op, inst.start));
