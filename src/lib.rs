@@ -1028,4 +1028,161 @@ mod tests {
             assert!(super::calc_witness("{}", &wcd).is_err());
         }
     }
+
+    // Builds a small graph .wcd with inputs a, b, c. If `swap` is set, the
+    // Mul and Add operations are swapped: the graph has the same number of
+    // nodes and inputs but calculates different values.
+    fn cache_test_wcd(swap: bool) -> Vec<u8> {
+        use crate::graph::{Node, Nodes, NodesInterface, Operation, TresOperation, UnoOperation, VecNodes};
+        let (op1, op2) = if swap {
+            (Operation::Add, Operation::Mul)
+        } else {
+            (Operation::Mul, Operation::Add)
+        };
+        let mut nodes = Nodes::new(bn254_prime, "bn128", VecNodes::new());
+        let one = nodes.const_node_idx_from_value(U254::from(1));
+        let a = nodes.push_noopt(Node::Input(1)).0;
+        let b = nodes.push_noopt(Node::Input(2)).0;
+        let c = nodes.push_noopt(Node::Input(3)).0;
+        let ab = nodes.push_noopt(Node::Op(op1, a, b)).0;
+        let abc = nodes.push_noopt(Node::Op(op2, ab, c)).0;
+        let neg_c = nodes.push_noopt(Node::UnoOp(UnoOperation::Neg, c)).0;
+        let sq_b = nodes.push_noopt(Node::Op(Operation::Mul, b, b)).0;
+        let tern = nodes.push_noopt(
+            Node::TresOp(TresOperation::TernCond, a, abc, neg_c)).0;
+        let witness_signals = vec![one, tern, sq_b, abc, a, b, c];
+        let input_infos = ["a", "b", "c"].iter().enumerate()
+            .map(|(i, name)| crate::vm2::InputInfo {
+                name: name.to_string(),
+                offset: i + 1,
+                lengths: vec![],
+                type_id: None,
+            })
+            .collect::<Vec<_>>();
+        let mut wcd = Vec::new();
+        crate::storage::serialize_witnesscalc_graph(
+            &mut wcd, &nodes, &witness_signals, &input_infos, &[]).unwrap();
+        wcd
+    }
+
+    fn cache_test_run(
+        wcd: &[u8], inputs: &str, reuse_cache: Option<&[u8]>) -> super::CalcWitnessResult {
+        super::calc_witness_with_cache(
+            inputs, wcd,
+            super::CalcWitnessOptions { reuse_cache, generate_cache: true }).unwrap()
+    }
+
+    fn cache_test_err(wcd: &[u8], inputs: &str, cache: &[u8]) -> String {
+        match super::calc_witness_with_cache(
+            inputs, wcd,
+            super::CalcWitnessOptions { reuse_cache: Some(cache), generate_cache: false }) {
+            Ok(_) => panic!("cache must be rejected"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    const CACHE_TEST_INPUTS: &str = r#"{"a": "3", "b": "5", "c": "7"}"#;
+
+    #[test]
+    fn test_witness_cache_round_trip() {
+        let wcd = cache_test_wcd(false);
+        let base = cache_test_run(&wcd, CACHE_TEST_INPUTS, None);
+        assert_eq!(base.witness, super::calc_witness(CACHE_TEST_INPUTS, &wcd).unwrap());
+        let cache = base.cache.as_deref().unwrap();
+
+        let cases = [
+            // no input changed
+            CACHE_TEST_INPUTS,
+            // one input changed
+            r#"{"a": "3", "b": "11", "c": "7"}"#,
+            r#"{"a": "0", "b": "5", "c": "7"}"#,
+            // all inputs changed
+            r#"{"a": "0", "b": "13", "c": "17"}"#,
+            r#"{"a": "19", "b": "13", "c": "17"}"#,
+        ];
+        for inputs in cases {
+            let cold = cache_test_run(&wcd, inputs, None);
+            let cached = cache_test_run(&wcd, inputs, Some(cache));
+            assert_eq!(cold.witness, cached.witness, "inputs: {}", inputs);
+            // the cache generated from the cached run holds the same node
+            // values as the one from the cold run
+            assert_eq!(cold.cache, cached.cache, "inputs: {}", inputs);
+        }
+        // sanity: the test inputs do produce different witnesses
+        assert_ne!(base.witness, cache_test_run(&wcd, cases[1], None).witness);
+    }
+
+    #[test]
+    fn test_witness_cache_other_graph_rejected() {
+        let wcd = cache_test_wcd(false);
+        let wcd2 = cache_test_wcd(true);
+        let res = cache_test_run(&wcd, CACHE_TEST_INPUTS, None);
+        let res2 = cache_test_run(&wcd2, CACHE_TEST_INPUTS, None);
+        let cache = res.cache.unwrap();
+        // the graphs have equal node and input counts but are different
+        assert_eq!(cache.len(), res2.cache.unwrap().len());
+        assert_ne!(res.witness, res2.witness);
+
+        let err = cache_test_err(&wcd2, CACHE_TEST_INPUTS, &cache);
+        assert!(err.contains("different circuit graph"), "{}", err);
+    }
+
+    #[test]
+    fn test_witness_cache_corrupt_rejected() {
+        let wcd = cache_test_wcd(false);
+        let cache = cache_test_run(&wcd, CACHE_TEST_INPUTS, None).cache.unwrap();
+
+        // truncated at every possible length
+        for len in 0..cache.len() {
+            cache_test_err(&wcd, CACHE_TEST_INPUTS, &cache[..len]);
+        }
+
+        let mut c = cache.clone();
+        c.push(0);
+        let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+        assert!(err.contains("truncated or has trailing data"), "{}", err);
+
+        let mut c = cache.clone();
+        c[0] ^= 1;
+        let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+        assert!(err.contains("Invalid witness cache file"), "{}", err);
+
+        // previous format version
+        let mut c = cache.clone();
+        c[..14].copy_from_slice(b"wtns.cache.001");
+        let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+        assert!(err.contains("Unsupported witness cache version"), "{}", err);
+
+        // header: magic (14), field size, prime size, nodes count, inputs count
+        for (offset, msg) in [
+            (14, "field size mismatch"), (18, "prime mismatch"),
+            (22, "node count mismatch"), (26, "input count mismatch")] {
+            let mut c = cache.clone();
+            c[offset] ^= 1;
+            let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+            assert!(err.contains(msg), "{}", err);
+            // a huge count must be rejected without allocating for it
+            let mut c = cache.clone();
+            c[offset..offset + 4].copy_from_slice(&[0xff; 4]);
+            let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+            assert!(err.contains(msg), "{}", err);
+        }
+
+        let mut c = cache.clone();
+        c[30 + 32] ^= 1;
+        let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+        assert!(err.contains("prime mismatch"), "{}", err);
+
+        // the first node value and the last input value are set to the prime
+        let values_start = 30 + 32 + 32;
+        for offset in [values_start, cache.len() - 32] {
+            let mut c = cache.clone();
+            c[offset..offset + 32].copy_from_slice(&bn254_prime.to_le_bytes_vec());
+            let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+            assert!(err.contains("not a field element"), "{}", err);
+            let mut c = cache.clone();
+            c[offset..offset + 32].copy_from_slice(&[0xff; 32]);
+            cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+        }
+    }
 }
