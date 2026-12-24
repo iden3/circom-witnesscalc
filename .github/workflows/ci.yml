@@ -13,6 +13,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  test-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Try to restore Rust artifacts from the cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check Rust version
+        run: |
+          rustc --version
+          cargo --version
+
+      # protoc is required by prost-build, libclang by bindgen (see build.rs)
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler libclang-dev
+
+      - name: Run tests
+        run: cargo test --locked --workspace
+
+      # Warnings are reported but do not fail the job: main is not
+      # warning-free yet.
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets --all-features
+
   build-macos:
     runs-on: macos-15
     steps:
