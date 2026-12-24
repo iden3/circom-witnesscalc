@@ -254,10 +254,11 @@ where
                                 indexes, call_stack)
                         }
                     };
-                    let signal_offset = cmp.subcomponents[subcomponent_idx]
+                    let sub_cmp = cmp.subcomponents[subcomponent_idx]
                         .as_ref()
-                        .unwrap()
-                        .signal_offset;
+                        .unwrap();
+                    let signal_offset = sub_cmp.signal_offset;
+                    let sub_cmp_has_run = sub_cmp.has_run;
 
                     if ctx.print_debug {
                         let location_rule = match load_bucket.src {
@@ -274,21 +275,8 @@ where
 
                     let mut result = Vec::with_capacity(size);
                     for i in 0..size {
-                        let idx = signal_idx + i;
-                        // A subcomponent output signal can be genuinely
-                        // unset here: some templates (e.g. recursive
-                        // base cases sized to a compile-time constant)
-                        // legitimately never assign every index of an
-                        // output array on every instantiation. Real
-                        // circom's own witness generators leave such
-                        // slots at their buffer's default (0); mirror
-                        // that instead of asserting, matching the
-                        // AddressType::Signal load path just above.
-                        if ctx.signal_node_idx[idx] == usize::MAX {
-                            ctx.signal_node_idx[idx] =
-                                ctx.nodes.const_node_idx_from_value(T::zero());
-                        }
-                        result.push(ctx.signal_node_idx[idx]);
+                        result.push(load_subcmp_signal_node(
+                            ctx, sub_cmp_has_run, signal_idx + i, call_stack));
                     }
                     result
                 }
@@ -590,8 +578,10 @@ where
                         }
                     };
 
-                    let signal_offset = cmp.subcomponents[subcomponent_idx]
-                        .as_ref().unwrap().signal_offset;
+                    let sub_cmp = cmp.subcomponents[subcomponent_idx]
+                        .as_ref().unwrap();
+                    let signal_offset = sub_cmp.signal_offset;
+                    let sub_cmp_has_run = sub_cmp.has_run;
 
                     if ctx.print_debug {
                         println!(
@@ -600,17 +590,9 @@ where
                             signal_idx, signal_offset + signal_idx);
                     }
 
-                    let signal_idx = signal_offset + signal_idx;
-                    // See the size-N load path above: a subcomponent
-                    // output can be legitimately never-assigned for a
-                    // given instantiation; default to the constant-0
-                    // node like real circom's own witness generators do,
-                    // rather than asserting.
-                    if ctx.signal_node_idx[signal_idx] == usize::MAX {
-                        ctx.signal_node_idx[signal_idx] =
-                            ctx.nodes.const_node_idx_from_value(T::zero());
-                    }
-                    ctx.signal_node_idx[signal_idx]
+                    load_subcmp_signal_node(
+                        ctx, sub_cmp_has_run, signal_offset + signal_idx,
+                        call_stack)
                 }
                 AddressType::Variable => {
                     match load_bucket.src {
@@ -2211,6 +2193,33 @@ impl<T: FieldOps + 'static> Var<T> {
     }
 }
 
+// Returns the node of a subcomponent signal that is being read.
+//
+// A template may legitimately never assign some of its output signals (e.g.
+// one index of an output array in a recursion base case). circom's own
+// witness generators leave such signals at 0, so a signal that is still
+// unset after its subcomponent has run is read as the constant 0. The
+// signal slot itself is left unset on purpose: pinning it to the zero node
+// would make associate_signal_to_node silently drop a later store.
+//
+// circom does not allow reading an output of a subcomponent before all its
+// inputs are set (error T3001), so an unset signal of a subcomponent that
+// has not run yet means the instructions were processed in a wrong order.
+fn load_subcmp_signal_node<T: FieldOps + 'static, NS: NodesStorage + 'static>(
+    ctx: &mut BuildCircuitContext<T, NS>, sub_cmp_has_run: bool,
+    signal_idx: usize, call_stack: &[String]) -> usize {
+
+    let signal_node = ctx.signal_node_idx[signal_idx];
+    if signal_node != usize::MAX {
+        return signal_node;
+    }
+    assert!(
+        sub_cmp_has_run,
+        "signal #{} is not set yet and its subcomponent has not run: {}",
+        signal_idx, call_stack.join(" -> "));
+    ctx.nodes.const_node_idx_from_value(T::zero())
+}
+
 fn load_n<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     ctx: &mut BuildCircuitContext<T, NS>, load_bucket: &LoadBucket,
     cmp: &mut ComponentInstance<T>, size: usize,
@@ -2273,8 +2282,10 @@ fn load_n<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                         call_stack)
                 }
             };
-            let signal_offset = cmp.subcomponents[subcomponent_idx]
-                .as_ref().unwrap().signal_offset;
+            let sub_cmp = cmp.subcomponents[subcomponent_idx]
+                .as_ref().unwrap();
+            let signal_offset = sub_cmp.signal_offset;
+            let sub_cmp_has_run = sub_cmp.has_run;
 
             if ctx.print_debug {
                 let location_rule = match load_bucket.src {
@@ -2291,13 +2302,8 @@ fn load_n<T: FieldOps + 'static, NS: NodesStorage + 'static>(
             let mut result = Vec::with_capacity(size);
             for i in 0..size {
                 let node_idx = if i < available_len {
-                    let idx = base_idx + i;
-                    let signal_node = ctx.signal_node_idx[idx];
-                    if signal_node == usize::MAX {
-                        ctx.nodes.const_node_idx_from_value(T::zero())
-                    } else {
-                        signal_node
-                    }
+                    load_subcmp_signal_node(
+                        ctx, sub_cmp_has_run, base_idx + i, call_stack)
                 } else {
                     ctx.nodes.const_node_idx_from_value(T::zero())
                 };
