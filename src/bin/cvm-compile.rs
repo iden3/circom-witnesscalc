@@ -2143,4 +2143,69 @@ i64.mreturn i64.3 i64.0 i64.3
             run_i64(functions, "ff.mcall $g_0 i64.5 i64.9\nx_r = i64.0\n"),
             Err("Memory address is out of bounds".to_string()));
     }
+
+    #[test]
+    fn test_i64_div_rem_errors() {
+        let div_by_zero = Err("Division by zero".to_string());
+        assert_eq!(i64_binop("i64.div", 7, 0), div_by_zero);
+        assert_eq!(i64_binop("i64.div", 0, 0), div_by_zero);
+        assert_eq!(i64_binop("i64.rem", 7, 0), div_by_zero);
+        // A zero dividend is fine
+        assert_eq!(i64_binop("i64.div", 0, 7), Ok(0));
+        assert_eq!(i64_binop("i64.rem", 0, 7), Ok(0));
+
+        // i64::MIN / -1 does not fit into i64
+        assert_eq!(
+            i64_binop("i64.div", i64::MIN, -1),
+            Err("Operation overflows".to_string()));
+        assert_eq!(i64_binop("i64.div", i64::MIN, 1), Ok(i64::MIN));
+        assert_eq!(i64_binop("i64.div", i64::MAX, -1), Ok(-i64::MAX));
+        // while the remainder is well defined
+        assert_eq!(i64_binop("i64.rem", i64::MIN, -1), Ok(0));
+        assert_eq!(i64_binop("i64.rem", i64::MIN, 10), Ok(-8));
+    }
+
+    #[test]
+    fn test_i64_pow_errors() {
+        let overflow = Err("Operation overflows".to_string());
+        assert_eq!(i64_binop("i64.pow", 2, 63), overflow);
+        assert_eq!(i64_binop("i64.pow", 3, 40), overflow);
+        assert_eq!(i64_binop("i64.pow", -2, 64), overflow);
+        assert_eq!(i64_binop("i64.pow", -2, 63), Ok(i64::MIN));
+        assert_eq!(i64_binop("i64.pow", 3, 39), Ok(4052555153018976267));
+
+        assert_eq!(
+            i64_binop("i64.pow", 2, -1),
+            Err("Negative exponent: -1".to_string()));
+        assert_eq!(
+            i64_binop("i64.pow", 1, i64::MIN),
+            Err(format!("Negative exponent: {}", i64::MIN)));
+
+        // The exponent is not truncated to 32 bits: 2^32 is not 0 and
+        // 2^32 + 1 is not 1.
+        assert_eq!(i64_binop("i64.pow", 2, 1 << 32), overflow);
+        assert_eq!(i64_binop("i64.pow", 2, (1 << 32) + 1), overflow);
+        assert_eq!(i64_binop("i64.pow", 0, 1 << 32), Ok(0));
+        assert_eq!(i64_binop("i64.pow", 1, i64::MAX), Ok(1));
+        assert_eq!(i64_binop("i64.pow", -1, 1 << 32), Ok(1));
+        assert_eq!(i64_binop("i64.pow", -1, (1 << 32) + 1), Ok(-1));
+        assert_eq!(i64_binop("i64.pow", -1, u32::MAX as i64), Ok(-1));
+    }
+
+    #[test]
+    fn test_i64_shift_errors() {
+        for op in ["i64.shl", "i64.shr"] {
+            assert_eq!(i64_binop(op, 0, 63), Ok(0), "{}", op);
+            for shift in [64, 65, i64::MAX, -1, i64::MIN] {
+                assert_eq!(
+                    i64_binop(op, 7, shift),
+                    Err(format!("Invalid shift amount: {}", shift)),
+                    "{} {}", op, shift);
+            }
+        }
+        // Bits shifted out are lost, it is not an overflow
+        assert_eq!(i64_binop("i64.shl", 3, 63), Ok(i64::MIN));
+        assert_eq!(i64_binop("i64.shl", -1, 1), Ok(-2));
+        assert_eq!(i64_binop("i64.shr", i64::MIN, 63), Ok(-1));
+    }
 }

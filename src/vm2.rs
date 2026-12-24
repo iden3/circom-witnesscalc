@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::Div};
+use std::collections::HashMap;
 use std::error::Error;
 #[cfg(feature = "parallel_components")]
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
@@ -176,7 +176,8 @@ pub enum OpCode {
     // Integer division (i64.div)
     // stack_i64:0 contains left operand   (dividend)
     // stack_i64:-1 contains right operand (divisor)
-    // Result (left / right) is pushed to stack_i64
+    // Result (left / right, truncated towards zero) is pushed to stack_i64
+    // Errors: division by zero, overflow (i64::MIN / -1)
     OpI64Div             = 74,
     // Bitwise AND (i64.and)
     // stack_i64:0  contains right operand
@@ -192,11 +193,14 @@ pub enum OpCode {
     // stack_i64:0  contains left operand  (base)
     // stack_i64:-1 contains right operand (exponent)
     // Result (base ^ exponent) is pushed to stack_i64
+    // Errors: negative exponent, overflow
     OpI64Pow             = 78,
     // Integer remainder (i64.rem)
     // stack_i64:0  contains left operand   (dividend)
     // stack_i64:-1 contains right operand  (divisor)
-    // Result (left % right) is pushed to stack_i64
+    // Result (left % right, with the sign of the dividend) is pushed to
+    // stack_i64
+    // Errors: division by zero
     OpI64Rem             = 79,
     // Integer less-than-or-equal comparison (i64.le)
     // stack_i64:0 contains right operand
@@ -212,11 +216,13 @@ pub enum OpCode {
     // stack_i64:0  contains left operand   (value)
     // stack_i64:-1 contains right operand  (shift amount)
     // Result (value << shift) is pushed to stack_i64
+    // Errors: shift amount is not in the range 0..=63
     OpI64Shl             = 80,
     // Arithmetic right shift (i64.shr)
     // stack_i64:0  contains left operand   (value)
     // stack_i64:-1 contains right operand  (shift amount)
     // Result (value >> shift) is pushed to stack_i64
+    // Errors: shift amount is not in the range 0..=63
     OpI64Shr             = 81,
     // Bitwise NOT (i64.bnot)
     // stack_i64:0 contains the operand
@@ -669,8 +675,12 @@ pub enum RuntimeError {
     InvalidFieldId(usize, usize),
     #[error("Operation overflows")]
     OperationOverflows,
-    #[error("Attempt divide by zero")]
-    AttemptDivideByZeroComponent,
+    #[error("Division by zero")]
+    DivisionByZero,
+    #[error("Negative exponent: {0}")]
+    NegativeExponent(i64),
+    #[error("Invalid shift amount: {0}")]
+    InvalidShiftAmount(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -790,6 +800,34 @@ fn calculate_args_size<T: FieldOps>(code: &[u8], arg_count: u8) -> Result<usize,
 }
 
 // Helper function to process function arguments
+/// Calculates base^exp for the i64.pow operation. Returns an error if the
+/// exponent is negative or the result does not fit into i64.
+fn i64_pow(base: i64, exp: i64) -> Result<i64, RuntimeError> {
+    if exp < 0 {
+        return Err(RuntimeError::NegativeExponent(exp));
+    }
+    match u32::try_from(exp) {
+        Ok(exp) => base.checked_pow(exp)
+            .ok_or(RuntimeError::OperationOverflows),
+        // The exponent is 2^32 or greater: only 0, 1 and -1 do not overflow
+        Err(_) => match base {
+            0 => Ok(0),
+            1 => Ok(1),
+            -1 => Ok(if exp % 2 == 0 { 1 } else { -1 }),
+            _ => Err(RuntimeError::OperationOverflows),
+        },
+    }
+}
+
+/// Validates the shift amount of the i64.shl and i64.shr operations: it
+/// must be in the range 0..=63.
+fn i64_shift_amount(shift: i64) -> Result<u32, RuntimeError> {
+    match u32::try_from(shift) {
+        Ok(s) if s < i64::BITS => Ok(s),
+        _ => Err(RuntimeError::InvalidShiftAmount(shift)),
+    }
+}
+
 fn process_function_arguments<T: FieldOps>(
     vm: &mut VM<T>, code: &[u8], arg_count: u8,
     component_tree: &Component<T>) -> Result<(), Box<dyn Error + Sync + Send>> {
@@ -2125,9 +2163,12 @@ where
                 let lhs = vm.pop_i64()?;
                 let rhs = vm.pop_i64()?;
                 if rhs == 0 {
-                    return Err(Box::new(RuntimeError::AttemptDivideByZeroComponent));
+                    return Err(Box::new(RuntimeError::DivisionByZero));
                 }
-                vm.push_i64(lhs.div(rhs));
+                // i64::MIN / -1 does not fit into i64
+                let result = lhs.checked_div(rhs)
+                    .ok_or(RuntimeError::OperationOverflows)?;
+                vm.push_i64(result);
             }
             OpCode::OpI64Pow => {
                 // The compiler pushes the right operand first, so the left
@@ -2135,21 +2176,19 @@ where
                 let base = vm.pop_i64()?;
                 let exp = vm.pop_i64()?;
 
-                if exp < 0 {
-                    return Err(Box::new(RuntimeError::I32ToUsizeConversion));
-                }
-
-                vm.push_i64(base.pow(exp as u32));
+                vm.push_i64(i64_pow(base, exp)?);
             }
             OpCode::OpI64Rem => {
                 let lhs = vm.pop_i64()?;
                 let rhs = vm.pop_i64()?;
 
                 if rhs == 0 {
-                    return Err(Box::new(RuntimeError::AttemptDivideByZeroComponent));
+                    return Err(Box::new(RuntimeError::DivisionByZero));
                 }
 
-                vm.push_i64(lhs % rhs);
+                // wrapping_rem differs from `%` only for i64::MIN % -1,
+                // where `%` panics; the result is 0.
+                vm.push_i64(lhs.wrapping_rem(rhs));
             }
             OpCode::OpI64And => {
                 let lhs = vm.pop_i64()?;
@@ -2163,25 +2202,13 @@ where
             }
             OpCode::OpI64Shl => {
                 let value = vm.pop_i64()?;
-                let shift = vm.pop_i64()?;
-
-                // Rust masks shift by & 63 automatically, but we ensure u32
-                // Ref: https://doc.rust-lang.org/std/primitive.i64.html
-                let s = (shift as u64 & 63) as u32;
-
-                let result = value.wrapping_shl(s);
-                vm.push_i64(result);
+                let shift = i64_shift_amount(vm.pop_i64()?)?;
+                vm.push_i64(value << shift);
             }
             OpCode::OpI64Shr => {
                 let value = vm.pop_i64()?;
-                let shift = vm.pop_i64()?;
-
-                // Rust masks shift by & 63 automatically, but we ensure u32
-                // Ref: https://doc.rust-lang.org/std/primitive.i64.html
-                let s = (shift as u64 & 63) as u32;
-
-                let result = value.wrapping_shr(s);
-                vm.push_i64(result);
+                let shift = i64_shift_amount(vm.pop_i64()?)?;
+                vm.push_i64(value >> shift);
             }
             OpCode::OpI64BNot => {
                 let val = vm.pop_i64()?;
