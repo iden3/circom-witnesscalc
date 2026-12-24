@@ -661,4 +661,150 @@ mod tests {
         assert_eq!(base, mont);
         assert_eq!(mont[0], p);
     }
+
+    /// Operands around every boundary the evaluators treat specially, canonical and not:
+    /// the prime itself, values above it, the half-prime sign boundary, the top of the
+    /// 254-bit range, and shift amounts around the bit width.
+    fn mixed_edge_values() -> Vec<U254> {
+        let p = bn254_prime;
+        let one = U254::from(1u64);
+        let half = (p - one) >> 1;
+        vec![
+            U254::from(0u64), one, U254::from(2u64),
+            p - one, p, p + one, p + U254::from(5u64),
+            half, half + one,
+            one << 253, U254::MAX,
+            U254::from(253u64), U254::from(254u64), U254::from(255u64), U254::from(256u64),
+        ]
+    }
+
+    /// Uniformly random non-canonical value in `[prime, 2^254)`.
+    fn rand_noncanonical(rng: &mut StdRng) -> U254 {
+        loop {
+            let v = U254::from_limbs([
+                rng.gen::<u64>(), rng.gen::<u64>(), rng.gen::<u64>(),
+                rng.gen::<u64>() & 0x3FFF_FFFF_FFFF_FFFF,
+            ]);
+            if v >= bn254_prime {
+                return v;
+            }
+        }
+    }
+
+    fn rand_mixed(rng: &mut StdRng, edges: &[U254]) -> U254 {
+        match rng.gen_range(0..3) {
+            0 => rand_canonical(rng),
+            1 => edges[rng.gen_range(0..edges.len())],
+            _ => rand_noncanonical(rng),
+        }
+    }
+
+    /// Run both evaluators, mapping a panic to `None`. The evaluators must agree on
+    /// panic-vs-value and, when they return, on every output.
+    fn assert_same_outcome(
+        nodes: &VecNodes, inputs: &[U254], outputs: &[usize], constants: &[U254],
+        ctx: &dyn Fn() -> String) -> bool {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let ff = Field::new(bn254_prime);
+        let base = catch_unwind(AssertUnwindSafe(
+            || evaluate(&ff, nodes, inputs, outputs, constants))).ok();
+        let mont = catch_unwind(AssertUnwindSafe(
+            || evaluate_bn254(&ff, nodes, inputs, outputs, constants))).ok();
+        assert_eq!(base, mont, "(None = panicked) {}", ctx());
+        base.is_some()
+    }
+
+    /// Every binary op, unary op and the ternary conditional in isolation, with canonical
+    /// and non-canonical operands in every position, fed both as constants and as inputs.
+    #[test]
+    fn noncanonical_operand_grid_matches_baseline() {
+        let mut rng = StdRng::seed_from_u64(0x254_0001);
+        let mut values = mixed_edge_values();
+        for _ in 0..3 {
+            values.push(rand_noncanonical(&mut rng));
+        }
+
+        for op in ALL_BINARY_OPS {
+            for &x in &values {
+                for &y in &values {
+                    let mut nodes = VecNodes::default();
+                    nodes.push(Node::Constant(0));
+                    nodes.push(Node::Constant(1));
+                    nodes.push(Node::Input(0));
+                    nodes.push(Node::Input(1));
+                    nodes.push(Node::Op(op, 0, 1));
+                    nodes.push(Node::Op(op, 2, 3));
+                    assert_same_outcome(
+                        &nodes, &[x, y], &[4, 5], &[x, y],
+                        &|| format!("op {op:?} x={x} y={y}"));
+                }
+            }
+        }
+
+        for op in ALL_UNO_OPS {
+            for &x in &values {
+                let mut nodes = VecNodes::default();
+                nodes.push(Node::Constant(0));
+                nodes.push(Node::Input(0));
+                nodes.push(Node::UnoOp(op, 0));
+                nodes.push(Node::UnoOp(op, 1));
+                assert_same_outcome(
+                    &nodes, &[x], &[2, 3], &[x], &|| format!("uno {op:?} x={x}"));
+            }
+        }
+
+        for &cond in &values {
+            for &(b, c) in &[(values[5], values[10]), (values[1], values[4])] {
+                let mut nodes = VecNodes::default();
+                nodes.push(Node::Constant(0));
+                nodes.push(Node::Input(0));
+                nodes.push(Node::Input(1));
+                nodes.push(Node::TresOp(TresOperation::TernCond, 0, 1, 2));
+                assert_same_outcome(
+                    &nodes, &[b, c], &[3], &[cond],
+                    &|| format!("terncond cond={cond} b={b} c={c}"));
+            }
+        }
+    }
+
+    /// Random graphs over every op whose inputs and constants mix canonical, boundary and
+    /// non-canonical values, so raw (unreduced) values propagate through chains of ops.
+    /// Every node is compared. Where the baseline panics, the graph is replayed prefix by
+    /// prefix so that everything before the panicking node is still compared and the
+    /// bn254 evaluator is required to panic at the same node.
+    #[test]
+    fn noncanonical_random_graphs_match_baseline() {
+        let edges = mixed_edge_values();
+        let mut rng = StdRng::seed_from_u64(0x254_0002);
+        let mut completed = 0;
+        const ITERATIONS: usize = 1500;
+        for iter in 0..ITERATIONS {
+            let (nodes, mut inputs, mut constants, outputs) =
+                random_graph(&mut rng, &ALL_BINARY_OPS, &ALL_UNO_OPS);
+            for v in inputs.iter_mut().chain(constants.iter_mut()) {
+                *v = rand_mixed(&mut rng, &edges);
+            }
+            let ctx = |len: usize| format!(
+                "iter={iter} prefix={len} nodes={:?} inputs={inputs:?} constants={constants:?}",
+                &nodes.nodes[..len]);
+
+            let n = nodes.len();
+            if assert_same_outcome(&nodes, &inputs, &outputs, &constants, &|| ctx(n)) {
+                completed += 1;
+                continue;
+            }
+            for len in 1..n {
+                let mut prefix = VecNodes::default();
+                for i in 0..len {
+                    prefix.push(nodes.get(i).unwrap());
+                }
+                if !assert_same_outcome(
+                    &prefix, &inputs, &outputs[..len], &constants, &|| ctx(len)) {
+                    break;
+                }
+            }
+        }
+        // Panicking graphs only compare a prefix; keep them from dominating the run.
+        assert!(completed * 2 > ITERATIONS, "only {completed} graphs ran to completion");
+    }
 }
