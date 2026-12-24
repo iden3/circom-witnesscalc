@@ -348,7 +348,9 @@ fn validate_mapped_signal_operand(
         checked_any_child = true;
         if let Some(io_defs) = io_map.get(&component.template_id) {
             if let Some(io_def) = io_defs.get(signal_code as usize) {
-                if io_def.lengths.len() == indexes_num {
+                // Zero indexes address the whole signal, whatever its
+                // dimensions are.
+                if indexes_num == 0 || io_def.lengths.len() == indexes_num {
                     checked_compatible_child = true;
                 }
             }

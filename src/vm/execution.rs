@@ -156,13 +156,10 @@ fn calc_mapped_signal_idx(
     let mut sig_idx: u32 = def.offset.try_into()
         .map_err(|_| "Signal index is too large".to_string())?;
 
+    // No indexes means access to the whole signal (e.g. `c[i].arr <== x`
+    // on a component whose template is only known at run time).
     if indexes.is_empty() {
-        if def.lengths.is_empty() {
-            return Ok(sig_idx);
-        }
-        return Err(format!(
-            "mapped signal code {} for template {} expects {} indexes, got 0",
-            signal_code, template_id, def.lengths.len()));
+        return Ok(sig_idx);
     }
 
     if def.lengths.len() != indexes.len() {

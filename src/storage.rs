@@ -1104,7 +1104,7 @@ mod tests {
     use std::rc::Rc;
     use crate::graph::{Node, NodesInterface, Operation, TresOperation, UnoOperation, VecNodes};
     use byteorder::ByteOrder;
-    use crate::vm::{build_component, execute, ComponentTmpl, OpCode};
+    use crate::vm::{build_component, execute, ComponentTmpl, InputStatus, OpCode};
     use crate::field::{bn254_prime, FieldOperations, U254, U64};
     use crate::InputSignalsInfo;
     use crate::storage::proto_deserializer::{deserialize_witnesscalc_graph_from_bytes, InputInfo};
@@ -1697,6 +1697,117 @@ mod tests {
         .unwrap_err();
 
         assert!(err.contains("template not found in io_map: 2"), "got: {err}");
+    }
+
+    // Signals layout: 0 is the constant one, 1..3 is main's `out[2]`,
+    // 3..5 is the child's `arr[2]`. The child's template is resolved through
+    // io_map, as for a component whose template is only known at run time.
+    fn mapped_array_legacy_circuit(code: Vec<u8>) -> CompiledCircuit {
+        let components = vec![ComponentTmpl {
+            symbol: "c".to_string(),
+            sub_cmp_idx: 0,
+            number_of_cmp: 1,
+            name_subcomponent: "c".to_string(),
+            signal_offset: 2,
+            signal_offset_jump: 0,
+            template_id: 1,
+            has_inputs: true,
+        }];
+        let mut circuit = minimal_legacy_circuit(code, components, vec![]);
+        circuit.templates.push(Template {
+            name: "child".to_string(),
+            code: vec![OpCode::NoOp as u8],
+            line_numbers: vec![],
+            components: vec![],
+            var_stack_depth: 0,
+            number_of_inputs: 2,
+        });
+        circuit.signals_num = 5;
+        circuit.constants = vec![U256::from(7u64), U256::from(9u64)];
+        circuit.io_map.insert(1, vec![IODef {
+            code: 0,
+            offset: 0,
+            lengths: vec![2],
+        }]);
+        circuit
+    }
+
+    fn mapped_subsignal_op(
+        op: OpCode, sigs_number: u32, indexes_number: u32) -> Vec<u8> {
+
+        let mut code = vec![op as u8];
+        code.extend(sigs_number.to_le_bytes());
+        code.push(0b1000_0000 | InputStatus::NoLast as u8);
+        code.extend(indexes_number.to_le_bytes());
+        code.extend(0_u32.to_le_bytes());
+        code
+    }
+
+    fn execute_legacy_circuit(
+        circuit: &CompiledCircuit) -> Result<Vec<Option<U256>>, String> {
+
+        let mut artifact = Vec::new();
+        serialize_witnesscalc_vm(&mut artifact, circuit).unwrap();
+        let circuit = deserialize_witnesscalc_vm(&artifact[..])
+            .map_err(|err| err.to_string())?;
+        let component = Rc::new(RefCell::new(build_component(
+            &circuit.templates,
+            circuit.main_template_id,
+            1,
+        )));
+        let mut signals = vec![None; circuit.signals_num];
+        execute(
+            component,
+            &circuit.templates,
+            &circuit.functions,
+            &circuit.constants,
+            &mut signals,
+            &circuit.io_map,
+            None,
+        )?;
+        Ok(signals)
+    }
+
+    #[test]
+    fn execute_vm_accepts_legacy_whole_array_mapped_signal_access() {
+        // c.arr <== [7, 9]; out <== c.arr;
+        let mut code = Vec::new();
+        for const_idx in 0..2_usize {
+            code.push(OpCode::GetConstant8 as u8);
+            code.extend(const_idx.to_le_bytes());
+        }
+        code.push(OpCode::Push4 as u8);
+        code.extend(0_u32.to_le_bytes());
+        code.extend(mapped_subsignal_op(OpCode::SetSubSignal, 2, 0));
+        code.push(OpCode::Push4 as u8);
+        code.extend(0_u32.to_le_bytes());
+        code.extend(mapped_subsignal_op(OpCode::GetSubSignal, 2, 0));
+        code.push(OpCode::SetSelfSignal4 as u8);
+        code.extend(0_u32.to_le_bytes());
+        code.extend(2_u32.to_le_bytes());
+
+        let signals = execute_legacy_circuit(
+            &mapped_array_legacy_circuit(code)).unwrap();
+
+        let want = [7u64, 9, 7, 9].map(|v| Some(U256::from(v)));
+        assert_eq!(&signals[1..], &want);
+    }
+
+    #[test]
+    fn deserialize_vm_rejects_legacy_mapped_signal_index_count_mismatch() {
+        // `arr` has one dimension, two indexes can not address it.
+        let mut code = Vec::new();
+        for _ in 0..3 {
+            code.push(OpCode::Push4 as u8);
+            code.extend(0_u32.to_le_bytes());
+        }
+        code.extend(mapped_subsignal_op(OpCode::GetSubSignal, 1, 2));
+        code.push(OpCode::SetSelfSignal4 as u8);
+        code.extend(0_u32.to_le_bytes());
+        code.extend(1_u32.to_le_bytes());
+
+        let err = deserialize_legacy_err(&mapped_array_legacy_circuit(code));
+        assert!(err.contains("with 2 indexes"), "got: {err}");
     }
 
     #[test]
