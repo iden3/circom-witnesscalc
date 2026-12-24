@@ -19,6 +19,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Try to restore Rust artifacts from the cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -30,7 +31,7 @@ jobs:
 
       - name: Install targets
         run: |
-          rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-linux-android x86_64-apple-ios x86_64-linux-android
+          rustup target add aarch64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim aarch64-linux-android x86_64-apple-ios x86_64-linux-android
           rustup target list --installed
 
       - name: Install dependencies
@@ -38,12 +39,19 @@ jobs:
         with:
           tools: protobuf
 
+      # The Makefile takes the NDK location from ANDROID_NDK_ROOT. Set it
+      # explicitly to the default NDK of the runner image.
+      - name: Select Android NDK
+        run: |
+          test -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin"
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+
       - name: Try to build everyting
         run: |
           make all
 
       - name: Lint
-        run: cargo clippy --all-targets --all-features --workspace
+        run: cargo clippy --locked --all-targets --all-features --workspace
 
       - name: Run tests
-        run: cargo test --all-targets --all-features --workspace
+        run: cargo test --locked --all-targets --all-features --workspace
