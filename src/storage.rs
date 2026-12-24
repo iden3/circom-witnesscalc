@@ -1794,6 +1794,28 @@ mod tests {
     }
 
     #[test]
+    fn execute_vm_sets_legacy_mapped_signal_by_last_stack_indexes() {
+        // c.arr[1] <== 9; c.arr[0] <== 7;
+        // The first mapped write of a run has a non-zero index.
+        let mut code = Vec::new();
+        for (const_idx, arr_idx) in [(1_usize, 1_u32), (0, 0)] {
+            code.push(OpCode::GetConstant8 as u8);
+            code.extend(const_idx.to_le_bytes());
+            code.push(OpCode::Push4 as u8);
+            code.extend(arr_idx.to_le_bytes());
+            code.push(OpCode::Push4 as u8);
+            code.extend(0_u32.to_le_bytes());
+            code.extend(mapped_subsignal_op(OpCode::SetSubSignal, 1, 1));
+        }
+
+        let signals = execute_legacy_circuit(
+            &mapped_array_legacy_circuit(code)).unwrap();
+
+        let want = [7u64, 9].map(|v| Some(U256::from(v)));
+        assert_eq!(&signals[3..], &want);
+    }
+
+    #[test]
     fn deserialize_vm_rejects_legacy_mapped_signal_index_count_mismatch() {
         // `arr` has one dimension, two indexes can not address it.
         let mut code = Vec::new();

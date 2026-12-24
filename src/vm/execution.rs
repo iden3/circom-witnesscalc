@@ -615,7 +615,9 @@ pub fn execute(
                     let signal_code = read_u32(code, ip);
                     ip += size_of::<u32>();
 
-                    let indexes = vm.stack_u32.split_off(indexes_number as usize);
+                    let indexes_idx = vm.stack_u32.len() - indexes_number as usize;
+
+                    let indexes = vm.stack_u32.split_off(indexes_idx);
 
                     let subcomponent = get_subcomponent(&cmp, cmp_idx)?;
                     let subcmp_template_id = subcomponent.borrow().template_id;
