@@ -317,6 +317,17 @@ fn collect_branch_stores<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     call_stack: &Vec<String>,
 ) -> Vec<BranchStore<T>> {
     let mut stores = Vec::new();
+    // The instructions of the branch have to see the variables as they are
+    // changed by the previous instructions of the same branch. So the
+    // collected variable stores are applied to cmp.vars for the time the
+    // branch is processed. The previous values are kept here to restore
+    // them after: it is the caller who decides what the variables are
+    // after the branch.
+    let mut vars_before: Vec<(usize, Option<Var<T>>)> = Vec::new();
+    let mut set_var = |cmp: &mut ComponentInstance<T>, var_idx: usize, value: &Var<T>| {
+        let before = cmp.vars[var_idx].replace(value.clone());
+        vars_before.push((var_idx, before));
+    };
     for inst in instructions {
         match **inst {
             Instruction::Store(ref store_bucket) => {
@@ -364,6 +375,7 @@ fn collect_branch_stores<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                             ctx, &store_bucket.src, cmp, dest_size,
                             call_stack);
                         for (offset, value) in values.into_iter().enumerate() {
+                            set_var(cmp, var_idx + offset, &value);
                             stores.push(BranchStore::Variable {
                                 var_idx: var_idx + offset,
                                 value,
@@ -382,6 +394,11 @@ fn collect_branch_stores<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                     Instruction::Branch(ref branch_bucket) => {
                         let nested = collect_branch_stores_from_branch(
                             ctx, cmp, branch_bucket, call_stack);
+                        for store in &nested {
+                            if let BranchStore::Variable { var_idx, value } = store {
+                                set_var(cmp, *var_idx, value);
+                            }
+                        }
                         stores.extend(nested);
                     }
                     Instruction::Assert(_) | Instruction::Log(_) => {}
@@ -391,6 +408,9 @@ fn collect_branch_stores<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                 }
             }
         }
+    }
+    for (var_idx, value) in vars_before.into_iter().rev() {
+        cmp.vars[var_idx] = value;
     }
     stores
 }
