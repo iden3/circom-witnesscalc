@@ -1023,8 +1023,7 @@ fn process_instruction<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                 ReturnType::Intermediate{ ..} => { todo!(); }
                 ReturnType::Final( ref final_data ) => {
                     store_function_return_results(
-                        ctx, final_data, &fn_vars, &r, call_stack,
-                        cmp);
+                        ctx, final_data, &r, call_stack, cmp);
                 }
             }
         }
@@ -1218,8 +1217,8 @@ fn process_instruction<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 }
 
 fn store_function_return_results_into_variable<T, NS>(
-    final_data: &FinalData, dest_size: usize, src_vars: &[Option<Var<T>>],
-    ret: &FnReturn<T>, dst_vars: &mut Vec<Option<Var<T>>>,
+    final_data: &FinalData, dest_size: usize, ret: &FnReturn<T>,
+    dst_vars: &mut Vec<Option<Var<T>>>,
     nodes: &mut Nodes<T, NS>, call_stack: &Vec<String>)
 where
     T: FieldOps + 'static,
@@ -1239,26 +1238,12 @@ where
                 calc_function_expression(location, dst_vars, nodes, call_stack)
                     .must_const_usize(nodes, call_stack);
 
-            match ret {
-                FnReturn::FnVar { idx, ln } => {
-                    assert_eq!(
-                        dest_size, *ln,
-                        "function returned {} values but destination expects {}",
-                        ln, dest_size);
-                    for i in 0..dest_size {
-                        let v = if let Some(v) = &src_vars[idx + i] {
-                            v
-                        } else {
-                            panic!("return value is not set {} / {}", idx, i)
-                        };
-                        dst_vars[lvar_idx + i] = Some(v.clone());
-                    }
-
-                }
-                FnReturn::Value(v) => {
-                    assert_eq!(dest_size, 1);
-                    dst_vars[lvar_idx] = Some(v.clone());
-                }
+            assert_eq!(
+                dest_size, ret.len(),
+                "function returned {} values but destination expects {}",
+                ret.len(), dest_size);
+            for (i, v) in ret.iter().enumerate() {
+                dst_vars[lvar_idx + i] = Some(v.clone());
             }
         }
         LocationRule::Mapped { .. } => { todo!() }
@@ -1269,7 +1254,6 @@ fn store_function_return_results_into_subsignal<T, NS>(
     ctx: &mut BuildCircuitContext<T, NS>,
     final_data: &FinalData,
     subcomponent_idx: usize,
-    src_vars: &[Option<Var<T>>],
     ret: &FnReturn<T>,
     call_stack: &Vec<String>,
     cmp: &mut ComponentInstance<T>)
@@ -1289,41 +1273,13 @@ where
         panic!("expected SubcmpSignal destination address type");
     };
 
-    let mut src_node_idxs: Vec<usize> = Vec::new();
-    match ret {
-        FnReturn::FnVar { idx, ln } => {
-            assert_eq!(
-                dest_size, *ln,
-                "function returned {} values but destination expects {}",
-                ln, dest_size);
-            for i in 0..dest_size {
-                match src_vars[idx+i] {
-                    Some(Var::Node(node_idx)) => {
-                        src_node_idxs.push(node_idx);
-                    }
-                    Some(Var::Value(v)) => {
-                        src_node_idxs.push(
-                            ctx.nodes.const_node_idx_from_value(v));
-                    }
-                    None => {
-                        panic!("variable at index {} is not set", i);
-                    }
-                }
-            }
-
-        }
-        FnReturn::Value(v) => {
-            assert_eq!(dest_size, 1);
-            match v {
-                Var::Node(node_idx) => {
-                    src_node_idxs.push(*node_idx);
-                }
-                Var::Value(v) => {
-                    src_node_idxs.push(ctx.nodes.const_node_idx_from_value(*v));
-                }
-            }
-        }
-    }
+    assert_eq!(
+        dest_size, ret.len(),
+        "function returned {} values but destination expects {}",
+        ret.len(), dest_size);
+    let src_node_idxs: Vec<usize> = ret.iter()
+        .map(|v| node_from_var(v, ctx.nodes))
+        .collect();
 
     let dest = SignalDestination {
         subcomponent_idx,
@@ -1337,7 +1293,7 @@ where
 
 fn store_function_return_results<T, NS> (
     ctx: &mut BuildCircuitContext<T, NS>, final_data: &FinalData,
-    src_vars: &[Option<Var<T>>], ret: &FnReturn<T>,
+    ret: &FnReturn<T>,
     call_stack: &Vec<String>, cmp: &mut ComponentInstance<T>)
 where
     T: FieldOps + 'static,
@@ -1349,7 +1305,7 @@ where
             let dest_size = resolve_size_for_template(
                 &final_data.context.size, cmp.template_id);
             store_function_return_results_into_variable(
-                final_data, dest_size, src_vars, ret, &mut cmp.vars, ctx.nodes,
+                final_data, dest_size, ret, &mut cmp.vars, ctx.nodes,
                 call_stack);
         }
         AddressType::SubcmpSignal { cmp_address, .. } => {
@@ -1357,7 +1313,7 @@ where
                 calc_expression(ctx, cmp_address, cmp, call_stack)
                     .must_const_usize(ctx.nodes, call_stack);
             store_function_return_results_into_subsignal(
-                ctx, final_data, subcomponent_idx, src_vars, ret,
+                ctx, final_data, subcomponent_idx, ret,
                 call_stack, cmp);
         }
     }
@@ -1390,22 +1346,21 @@ fn run_function<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 
     ctx.push_stack(fn_name.to_string());
 
-    let mut r: Option<FnReturn<T>> = None;
-    let mut pending_returns: Vec<(usize, Var<T>)> = Vec::new();
-    for i in &f.body {
-        r = process_function_instruction(
-            ctx, i, fn_vars, &call_stack, &mut pending_returns);
-        if r.is_some() {
-            break;
-        }
-    }
+    let mut ret = FnReturnState::NotReturned;
+    process_function_instructions(
+        ctx, &f.body, fn_vars, &call_stack, &mut ret);
     // println!("{}", f.to_string());
 
     ctx.pop_stack();
 
-    let r = r.expect("no return found");
-    let r = finalize_function_return(
-        r, &mut pending_returns, fn_vars, ctx.nodes, &call_stack);
+    let r = match ret {
+        FnReturnState::Returned(values) => values,
+        FnReturnState::NotReturned => panic!(
+            "no return found: {}", call_stack.join(" -> ")),
+        FnReturnState::Maybe(..) => panic!(
+            "function does not return on every path: {}",
+            call_stack.join(" -> ")),
+    };
     if ctx.print_debug {
         println!("Function {} done in {:?}", fn_name, start.unwrap().elapsed());
     }
@@ -1426,48 +1381,119 @@ fn run_builtin_sqrt<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 
     let arg_idx = node_from_var(&arg, ctx.nodes);
     let node_idx = ctx.nodes.push(Node::UnoOp(UnoOperation::Sqrt, arg_idx)).0;
-    FnReturn::Value(Var::Node(node_idx))
+    vec![Var::Node(node_idx)]
 }
 
-fn finalize_function_return<T: FieldOps + 'static, NS: NodesStorage + 'static>(
-    ret: FnReturn<T>, pending_returns: &mut Vec<(usize, Var<T>)>,
-    fn_vars: &[Option<Var<T>>], nodes: &mut Nodes<T, NS>,
-    call_stack: &[String]) -> FnReturn<T> {
+// Returns `cond ? if_var : else_var`.
+fn tern_var<T: FieldOps + 'static, NS: NodesStorage + 'static>(
+    nodes: &mut Nodes<T, NS>, cond_node_idx: usize, if_var: &Var<T>,
+    else_var: &Var<T>) -> Var<T> {
 
-    if pending_returns.is_empty() {
-        return ret;
+    let if_idx = node_from_var(if_var, nodes);
+    let else_idx = node_from_var(else_var, nodes);
+    if if_idx == else_idx {
+        return if_var.clone();
     }
-
-    let mut ret_var = fn_return_to_var(ret, fn_vars, call_stack);
-    while let Some((cond_idx, if_var)) = pending_returns.pop() {
-        let if_idx = node_from_var(&if_var, nodes);
-        let else_idx = node_from_var(&ret_var, nodes);
-        let node_idx = nodes.push(Node::TresOp(
-            TresOperation::TernCond, cond_idx, if_idx, else_idx)).0;
-        ret_var = Var::Node(node_idx);
-    }
-    FnReturn::Value(ret_var)
+    Var::Node(nodes.push(Node::TresOp(
+        TresOperation::TernCond, cond_node_idx, if_idx, else_idx)).0)
 }
 
-fn fn_return_to_var<T: FieldOps + 'static>(
-    ret: FnReturn<T>, fn_vars: &[Option<Var<T>>],
-    call_stack: &[String]) -> Var<T> {
+// Element-wise `cond ? if_values : else_values` of two return values of
+// the same function.
+fn tern_fn_return<T: FieldOps + 'static, NS: NodesStorage + 'static>(
+    nodes: &mut Nodes<T, NS>, cond_node_idx: usize, if_values: &FnReturn<T>,
+    else_values: &FnReturn<T>, call_stack: &[String]) -> FnReturn<T> {
 
-    match ret {
-        FnReturn::Value(v) => v,
-        FnReturn::FnVar { idx, ln } => {
-            assert_eq!(
-                ln, 1,
-                "multi-value returns are not supported in conditional return handling: {}",
-                call_stack.join(" -> "));
-            fn_vars[idx].as_ref().unwrap_or_else(|| {
-                panic!(
-                    "return variable is not set: {}/{}",
-                    idx, call_stack.join(" -> "));
-            }).clone()
+    assert_eq!(
+        if_values.len(), else_values.len(),
+        "return statements of a function return different number of values: {}",
+        call_stack.join(" -> "));
+    assert_eq!(
+        if_values.len(), 1,
+        "multi-value returns are not supported in conditional return handling: {}",
+        call_stack.join(" -> "));
+    if_values.iter().zip(else_values.iter())
+        .map(|(if_var, else_var)| {
+            tern_var(nodes, cond_node_idx, if_var, else_var)
+        })
+        .collect()
+}
+
+// Executes a return statement that returns `values`.
+fn fn_return<T: FieldOps + 'static, NS: NodesStorage + 'static>(
+    ret: &mut FnReturnState<T>, values: FnReturn<T>,
+    nodes: &mut Nodes<T, NS>, call_stack: &[String]) {
+
+    *ret = match std::mem::replace(ret, FnReturnState::NotReturned) {
+        FnReturnState::NotReturned => FnReturnState::Returned(values),
+        FnReturnState::Maybe(returned_node_idx, earlier_values) => {
+            // An earlier return statement wins over this one.
+            FnReturnState::Returned(tern_fn_return(
+                nodes, returned_node_idx, &earlier_values, &values,
+                call_stack))
         }
-    }
+        FnReturnState::Returned(_) => panic!(
+            "[assertion] return statement is reached after the function has returned: {}",
+            call_stack.join(" -> ")),
+    };
 }
+
+// Joins the return states of the two sides of a branch on a non-constant
+// condition. Both sides started from the same state.
+fn merge_fn_return_states<T, NS>(
+    nodes: &mut Nodes<T, NS>, cond_node_idx: usize,
+    if_ret: FnReturnState<T>, else_ret: FnReturnState<T>,
+    call_stack: &[String]) -> FnReturnState<T>
+where
+    T: FieldOps + 'static,
+    NS: NodesStorage + 'static {
+
+    use FnReturnState::{Maybe, NotReturned, Returned};
+
+    // The node that is non-zero if the function has returned.
+    let returned_node_idx = match (&if_ret, &else_ret) {
+        (NotReturned, NotReturned) => return NotReturned,
+        (Returned(if_values), Returned(else_values)) => {
+            return Returned(tern_fn_return(
+                nodes, cond_node_idx, if_values, else_values, call_stack));
+        }
+        (Returned(_), NotReturned) => cond_node_idx,
+        (NotReturned, Returned(_)) => nodes.push(
+            Node::UnoOp(UnoOperation::Lnot, cond_node_idx)).0,
+        _ => {
+            let mut side_node_idx = |side: &FnReturnState<T>| match side {
+                NotReturned => nodes.const_node_idx_from_value(T::zero()),
+                Maybe(returned_node_idx, _) => *returned_node_idx,
+                Returned(_) => nodes.const_node_idx_from_value(T::one()),
+            };
+            let if_idx = side_node_idx(&if_ret);
+            let else_idx = side_node_idx(&else_ret);
+            if if_idx == else_idx {
+                if_idx
+            } else {
+                nodes.push(Node::TresOp(
+                    TresOperation::TernCond, cond_node_idx, if_idx,
+                    else_idx)).0
+            }
+        }
+    };
+
+    // The values of the side that has not returned are never used: the
+    // node above is zero whenever the condition selects that side.
+    let values = match (if_ret, else_ret) {
+        (Maybe(_, if_values) | Returned(if_values),
+         Maybe(_, else_values) | Returned(else_values)) => {
+            tern_fn_return(
+                nodes, cond_node_idx, &if_values, &else_values, call_stack)
+        }
+        (Maybe(_, values) | Returned(values), NotReturned) => values,
+        (NotReturned, Maybe(_, values) | Returned(values)) => values,
+        (NotReturned, NotReturned) => unreachable!(),
+    };
+
+    Maybe(returned_node_idx, values)
+}
+
 fn calc_function_expression_n<T, NS>(
     inst: &InstructionPointer, fn_vars: &mut Vec<Option<Var<T>>>,
     nodes: &mut Nodes<T, NS>, n: usize,
@@ -1637,9 +1663,28 @@ where
     }
 }
 
-enum FnReturn<T: FieldOps> {
-    FnVar{idx: usize, ln: usize},
-    Value(Var<T>),
+// The values a function returns: one for a scalar, the elements for an
+// array.
+type FnReturn<T> = Vec<Var<T>>;
+
+// What is known about the return of a function at some point of its body.
+//
+// A return statement under a condition that is not known at graph-build
+// time (it depends on a signal) does not stop the processing of the
+// function: the instructions after it are processed too, as they run when
+// the condition is false. Their effect on the result of the function is
+// discarded by the ternary operation that the next return statement puts
+// on top of the values recorded here.
+#[derive(Clone)]
+enum FnReturnState<T: FieldOps> {
+    // No return statement was reached.
+    NotReturned,
+    // The function has returned if and only if the node with this index
+    // is not zero. In that case it has returned these values.
+    Maybe(usize, FnReturn<T>),
+    // The function has returned these values, there is nothing more to
+    // process.
+    Returned(FnReturn<T>),
 }
 
 fn build_return<T: FieldOps + 'static, NS: NodesStorage + 'static>(
@@ -1648,22 +1693,27 @@ fn build_return<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 
     match *return_bucket.value {
         Instruction::Load(ref load_bucket) => {
-            FnReturn::FnVar {
-                idx: calc_return_load_idx(
-                    load_bucket, fn_vars, nodes, call_stack),
-                ln: return_bucket.with_size,
-            }
+            let idx = calc_return_load_idx(
+                load_bucket, fn_vars, nodes, call_stack);
+            // Take the values now: the variables may be changed by the
+            // instructions processed after a conditional return.
+            (idx..idx + return_bucket.with_size)
+                .map(|i| fn_vars[i].as_ref().unwrap_or_else(|| {
+                    panic!(
+                        "return variable is not set: {}/{}",
+                        i, call_stack.join(" -> "));
+                }).clone())
+                .collect()
         }
         Instruction::Compute(ref compute_bucket) => {
+            assert_eq!(return_bucket.with_size, 1, "expected one result value");
             let v = compute_function_expression(
                 compute_bucket, fn_vars, nodes, call_stack);
-            FnReturn::Value(v)
+            vec![v]
         }
         Instruction::Value(ref value_bucket) => {
-            let mut vars = var_from_value_instruction_n(
-                value_bucket, nodes, 1, call_stack);
-            assert_eq!(vars.len(), 1, "expected one result value");
-            FnReturn::Value(vars.pop().unwrap())
+            assert_eq!(return_bucket.with_size, 1, "expected one result value");
+            var_from_value_instruction_n(value_bucket, nodes, 1, call_stack)
         }
         _ => {
             panic!("unexpected instruction for return statement: {}",
@@ -1695,32 +1745,18 @@ fn calc_return_load_idx<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 // Reconciles a dynamic (signal-dependent) if/else's two independently-run
 // variable states back into fn_vars, one slot at a time: where a variable's
 // value is the same on both sides, keep it as-is; where the branches
-// disagree, build a TernCond over the two values, falling back to the
-// pre-branch value for whichever side never touched that variable at all
-// (mirrors collect_branch_stores_from_branch's template-level equivalent).
+// disagree, build a TernCond over the two values. Both sides started from
+// the same variables, fn_vars holds the else-branch's ones.
 fn merge_ternary_fn_vars<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     ctx: &mut BuildCircuitContext<T, NS>, cond_node_idx: usize,
-    vars_before: &[Option<Var<T>>], vars_after_if: &[Option<Var<T>>],
-    vars_after_else: &[Option<Var<T>>], fn_vars: &mut [Option<Var<T>>],
+    vars_after_if: &[Option<Var<T>>], fn_vars: &mut [Option<Var<T>>],
     call_stack: &Vec<String>) {
 
     for idx in 0..fn_vars.len() {
-        let if_val = vars_after_if[idx].clone().or_else(|| vars_before[idx].clone());
-        let else_val = vars_after_else[idx].clone().or_else(|| vars_before[idx].clone());
-
-        fn_vars[idx] = match (if_val, else_val) {
+        fn_vars[idx] = match (&vars_after_if[idx], &fn_vars[idx]) {
             (None, None) => None,
             (Some(if_v), Some(else_v)) => {
-                let if_node = node_from_var(&if_v, ctx.nodes);
-                let else_node = node_from_var(&else_v, ctx.nodes);
-                if if_node == else_node {
-                    Some(if_v)
-                } else {
-                    let node_idx = ctx.nodes.push(Node::TresOp(
-                        TresOperation::TernCond, cond_node_idx, if_node,
-                        else_node)).0;
-                    Some(Var::Node(node_idx))
-                }
+                Some(tern_var(ctx.nodes, cond_node_idx, if_v, else_v))
             }
             _ => panic!(
                 "variable #{} is set on only one side of a dynamic \
@@ -1731,11 +1767,27 @@ fn merge_ternary_fn_vars<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     }
 }
 
+// Processes the instructions until the function returns.
+fn process_function_instructions<T, NS>(
+    ctx: &mut BuildCircuitContext<T, NS>, instructions: &[InstructionPointer],
+    fn_vars: &mut Vec<Option<Var<T>>>,
+    call_stack: &Vec<String>, ret: &mut FnReturnState<T>)
+where
+    T: FieldOps + 'static,
+    NS: NodesStorage + 'static {
+
+    for inst in instructions {
+        if matches!(ret, FnReturnState::Returned(_)) {
+            break;
+        }
+        process_function_instruction(ctx, inst, fn_vars, call_stack, ret);
+    }
+}
+
 fn process_function_instruction<T, NS>(
     ctx: &mut BuildCircuitContext<T, NS>, inst: &InstructionPointer,
     fn_vars: &mut Vec<Option<Var<T>>>,
-    call_stack: &Vec<String>, pending_returns: &mut Vec<(usize, Var<T>)>
-) -> Option<FnReturn<T>>
+    call_stack: &Vec<String>, ret: &mut FnReturnState<T>)
 where
     T: FieldOps + 'static,
     NS: NodesStorage + 'static {
@@ -1775,7 +1827,6 @@ where
                                     fn_vars[lvar_idx + i] = Some(values[i].clone());
                                 }
                             }
-                            None
                         }
                         LocationRule::Mapped {..} => {
                             panic!("mapped location is not supported");
@@ -1799,13 +1850,8 @@ where
                     } else {
                         &branch_bucket.else_branch
                     };
-                    for i in branch {
-                        let r = process_function_instruction(
-                            ctx, i, fn_vars, call_stack, pending_returns);
-                        if r.is_some() {
-                            return r;
-                        }
-                    }
+                    process_function_instructions(
+                        ctx, branch, fn_vars, call_stack, ret);
                 }
                 Err(NodeConstErr::InputSignal) => { // dynamic condition expression
                     // A signal-dependent condition means both possible
@@ -1827,80 +1873,38 @@ where
                     };
 
                     let vars_before = fn_vars.clone();
+                    let ret_before = ret.clone();
 
-                    let mut if_ret: Option<FnReturn<T>> = None;
-                    for inst in &branch_bucket.if_branch {
-                        if let Some(r) = process_function_instruction(
-                            ctx, inst, fn_vars, call_stack, pending_returns) {
-                            if_ret = Some(r);
-                            break;
-                        }
-                    }
-                    let vars_after_if = fn_vars.clone();
-                    let if_ret_var = if_ret.map(
-                        |r| fn_return_to_var(r, &vars_after_if, call_stack));
+                    process_function_instructions(
+                        ctx, &branch_bucket.if_branch, fn_vars, call_stack,
+                        ret);
+                    let vars_after_if = std::mem::replace(fn_vars, vars_before);
+                    let ret_after_if = std::mem::replace(ret, ret_before);
 
-                    *fn_vars = vars_before.clone();
-                    let mut else_ret: Option<FnReturn<T>> = None;
-                    for inst in &branch_bucket.else_branch {
-                        if let Some(r) = process_function_instruction(
-                            ctx, inst, fn_vars, call_stack, pending_returns) {
-                            else_ret = Some(r);
-                            break;
-                        }
-                    }
-                    let vars_after_else = fn_vars.clone();
-                    let else_ret_var = else_ret.map(
-                        |r| fn_return_to_var(r, &vars_after_else, call_stack));
+                    process_function_instructions(
+                        ctx, &branch_bucket.else_branch, fn_vars, call_stack,
+                        ret);
 
-                    match (if_ret_var, else_ret_var) {
-                        (Some(vif), Some(velse)) => {
-                            // Both branches unconditionally return - nothing
-                            // after this statement is reachable either way,
-                            // so the ternary of the two return values IS
-                            // this whole statement's result. Propagate it up
-                            // immediately, same as the function's ordinary
-                            // Instruction::Return handling.
-                            let if_idx = node_from_var(&vif, ctx.nodes);
-                            let else_idx = node_from_var(&velse, ctx.nodes);
-                            let tern_node_idx = ctx.nodes.push(Node::TresOp(
-                                TresOperation::TernCond, cond_node_idx,
-                                if_idx, else_idx));
-                            return Some(FnReturn::Value(
-                                Var::Node(tern_node_idx.0)));
-                        }
-                        (Some(vif), None) => {
-                            // If-branch always returns, else-branch (which
-                            // may be empty) falls through. Defer the early
-                            // return via pending_returns - resolved against
-                            // the function's eventual real return value in
-                            // finalize_function_return - and continue with
-                            // the else-branch's variable state, since that's
-                            // what's actually reachable when cond is false.
-                            pending_returns.push((cond_node_idx, vif));
-                            *fn_vars = vars_after_else;
-                        }
-                        (None, Some(velse)) => {
-                            // Symmetric case: pending_returns is always
-                            // "cond true -> early return", so negate the
-                            // condition for an else-only return.
-                            let not_cond_idx = ctx.nodes.push(
-                                Node::UnoOp(UnoOperation::Lnot, cond_node_idx)).0;
-                            pending_returns.push((not_cond_idx, velse));
-                            *fn_vars = vars_after_if;
-                        }
-                        (None, None) => {
-                            // Neither branch returns - merge local variable
-                            // state var-by-var. fn_vars currently holds the
-                            // else-branch's post-state (from the reset+run
-                            // above); merge_ternary_fn_vars overwrites it in
-                            // place with the reconciled result.
-                            merge_ternary_fn_vars(
-                                ctx, cond_node_idx, &vars_before,
-                                &vars_after_if, &vars_after_else, fn_vars,
-                                call_stack);
-                        }
+                    // The variables are used only by the instructions that
+                    // run if the function has not returned. So if one side
+                    // always returns, they are the variables of the other
+                    // side. If both sides always return, nothing more is
+                    // processed and the variables do not matter.
+                    if matches!(ret_after_if, FnReturnState::Returned(_)) {
+                        // fn_vars holds the else-branch's variables
+                    } else if matches!(ret, FnReturnState::Returned(_)) {
+                        *fn_vars = vars_after_if;
+                    } else {
+                        merge_ternary_fn_vars(
+                            ctx, cond_node_idx, &vars_after_if, fn_vars,
+                            call_stack);
                     }
+
+                    let ret_after_else =
+                        std::mem::replace(ret, FnReturnState::NotReturned);
+                    *ret = merge_fn_return_states(
+                        ctx.nodes, cond_node_idx, ret_after_if,
+                        ret_after_else, call_stack);
                 }
                 Err(e) => {
                     panic!(
@@ -1908,11 +1912,12 @@ where
                         e, call_stack.join(" -> "));
                 }
             }
-            None
         }
         Instruction::Return(ref return_bucket) => {
             // println!("return bucket: {}", return_bucket.to_string());
-            Some(build_return(return_bucket, fn_vars, ctx.nodes, call_stack))
+            let values = build_return(
+                return_bucket, fn_vars, ctx.nodes, call_stack);
+            fn_return(ret, values, ctx.nodes, call_stack);
         }
         Instruction::Loop(ref loop_bucket) => {
             // if call_stack.last().unwrap() == "long_div" {
@@ -1922,17 +1927,14 @@ where
                 &loop_bucket.continue_condition, fn_vars, ctx.nodes,
                 call_stack) {
 
-                for i in &loop_bucket.body {
-                    // A return inside the loop body terminates the loop
-                    // and the function
-                    let r = process_function_instruction(
-                        ctx, i, fn_vars, call_stack, pending_returns);
-                    if r.is_some() {
-                        return r;
-                    }
+                // A return inside the loop body terminates the loop
+                // and the function
+                process_function_instructions(
+                    ctx, &loop_bucket.body, fn_vars, call_stack, ret);
+                if matches!(ret, FnReturnState::Returned(_)) {
+                    break;
                 }
             };
-            None
         }
         Instruction::Call(ref call_bucket) => {
             let mut new_fn_vars: Vec<Option<Var<T>>> = vec![None; call_bucket.arena_size];
@@ -1958,15 +1960,13 @@ where
                 ReturnType::Final( ref final_data ) => {
                     let dest_size = expect_single_size(&final_data.context.size);
                     store_function_return_results_into_variable(
-                        final_data, dest_size, &new_fn_vars, &r, fn_vars, ctx.nodes,
+                        final_data, dest_size, &r, fn_vars, ctx.nodes,
                         call_stack);
                 }
             };
-            None
         }
         Instruction::Assert(_) => {
             // asserts are not supported in witness graph
-            None
         }
         _ => {
             panic!(
