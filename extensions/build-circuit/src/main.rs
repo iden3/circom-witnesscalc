@@ -1408,10 +1408,6 @@ fn tern_fn_return<T: FieldOps + 'static, NS: NodesStorage + 'static>(
         if_values.len(), else_values.len(),
         "return statements of a function return different number of values: {}",
         call_stack.join(" -> "));
-    assert_eq!(
-        if_values.len(), 1,
-        "multi-value returns are not supported in conditional return handling: {}",
-        call_stack.join(" -> "));
     if_values.iter().zip(else_values.iter())
         .map(|(if_var, else_var)| {
             tern_var(nodes, cond_node_idx, if_var, else_var)
