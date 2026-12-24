@@ -1,5 +1,5 @@
 use std::io::{Cursor, Error, ErrorKind, Read};
-use crate::field::{bn254_prime, FieldOperations, FieldOps, U254, U64};
+use crate::field::{bn254_prime, grumpkin_prime, FieldOperations, FieldOps, U254, U64};
 use crate::graph::{Node, Nodes, NodesInterface, NodesStorage, Operation, TresOperation, UnoOperation, VecNodes};
 use crate::InputSignalsInfo;
 use crate::storage::{deserialize_input_signal_info, read_message, WriteBackReader, WITNESSCALC_GRAPH_MAGIC_002, WITNESSCALC_GRAPH_MAGIC_001};
@@ -99,7 +99,7 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
             decode_graph_nodes(bytes, idx, nodes_num, metadata_offset, &mut nodes)?;
             Box::new(nodes)
         }
-        Some(GraphPrimeKind::Bn254) => {
+        Some(GraphPrimeKind::Bn254) | Some(GraphPrimeKind::Grumpkin) => {
             let node_storage = VecNodes::new();
             let mut nodes = Nodes::new(
                 prime, curve_name, node_storage);
@@ -148,6 +148,8 @@ const GOLDILOCKS_PRIME: u64 = 18446744069414584321;
 enum GraphPrimeKind {
     Bn254,
     Goldilocks,
+    // Decoded on the same generic U254 path as Bn254.
+    Grumpkin,
 }
 
 fn graph_prime_kind(prime: U254) -> Option<GraphPrimeKind> {
@@ -155,6 +157,8 @@ fn graph_prime_kind(prime: U254) -> Option<GraphPrimeKind> {
         Some(GraphPrimeKind::Bn254)
     } else if prime == U254::from(GOLDILOCKS_PRIME) {
         Some(GraphPrimeKind::Goldilocks)
+    } else if prime == grumpkin_prime {
+        Some(GraphPrimeKind::Grumpkin)
     } else {
         None
     }

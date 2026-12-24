@@ -722,6 +722,52 @@ mod tests {
     }
 
     #[test]
+    fn test_calc_witness_accepts_graph_grumpkin_prime() {
+        use crate::field::grumpkin_prime;
+        use crate::graph::{evaluate, Node, Nodes, NodesInterface, Operation, VecNodes};
+        use crate::storage::proto_deserializer::deserialize_witnesscalc_graph_from_bytes;
+        use crate::storage::serialize_witnesscalc_graph;
+
+        // build-circuit -p grumpkin emits the Grumpkin prime as Nodes<U254>;
+        // such a graph must keep decoding and evaluating on the U254 path.
+        let mut nodes = Nodes::new(grumpkin_prime, "grumpkin", VecNodes::new());
+        let zero = nodes.const_node_idx_from_value(U254::from(0));
+        let one = nodes.const_node_idx_from_value(U254::from(1));
+        // 0 - 1 = p - 1, (p - 1) * (p - 1) = 1, 1 / (p - 1) = p - 1
+        let minus_one = nodes.push_noopt(Node::Op(Operation::Sub, zero, one)).0;
+        let sqr = nodes.push_noopt(Node::Op(Operation::Mul, minus_one, minus_one)).0;
+        let inv = nodes.push_noopt(Node::Op(Operation::Div, one, minus_one)).0;
+        let signals = [minus_one, sqr, inv];
+
+        let mut bytes = Vec::new();
+        serialize_witnesscalc_graph(&mut bytes, &nodes, &signals, &[], &[]).unwrap();
+
+        let (decoded, decoded_signals, _) =
+            deserialize_witnesscalc_graph_from_bytes(&bytes).unwrap();
+        assert_eq!(decoded_signals, signals);
+        let decoded = decoded.as_any().downcast_ref::<Nodes<U254, VecNodes>>().unwrap();
+        assert_eq!(decoded.prime(), grumpkin_prime);
+
+        // The results differ from what the bn254 modulus would give.
+        let p_minus_one = grumpkin_prime - U254::from(1);
+        assert_ne!(p_minus_one, bn254_prime - U254::from(1));
+        let want = vec![p_minus_one, U254::from(1), p_minus_one];
+        let got = evaluate(
+            &decoded.ff, &decoded.nodes, &[], &decoded_signals, &decoded.constants);
+        assert_eq!(got, want);
+
+        let result = panic::catch_unwind(|| super::calc_witness("{}", &bytes));
+        assert!(result.is_ok(), "calc_witness must not panic");
+        let wtns = result.unwrap().unwrap();
+        assert!(wtns.starts_with(b"wtns"));
+        // The witness values are the trailing section of the wtns file.
+        let want_bytes: Vec<u8> = want.iter()
+            .flat_map(|v| v.as_le_slice()[..32].to_vec())
+            .collect();
+        assert!(wtns.ends_with(&want_bytes));
+    }
+
+    #[test]
     fn test_calc_witness_rejects_graph_composite_prime() {
         use crate::graph::{Node, Nodes, NodesInterface, Operation, VecNodes};
         use crate::storage::serialize_witnesscalc_graph;

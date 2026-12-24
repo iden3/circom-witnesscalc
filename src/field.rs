@@ -267,6 +267,10 @@ pub type U254 = ruint::Uint<254, 4>;
 
 pub const bn254_prime: U254 = uint!(21888242871839275222246405745257275088548364400416034343698204186575808495617_U254);
 
+// Grumpkin scalar field modulus (equal to the BN254 base field modulus), the
+// prime circom uses for `-p grumpkin`.
+pub const grumpkin_prime: U254 = uint!(21888242871839275222246405745257275088696311157297823662689037894645226208583_U254);
+
 impl FieldOps for U254 {
 
     const BITS: usize = 254;
