@@ -290,7 +290,10 @@ pub enum OpCode {
     FfReturn             = 44,
     // Convert i64 to field element (ff.extend_i64)
     // stack_i64:0 contains the operand (i64)
-    // Result (FF(value)) is pushed to stack_ff
+    // The 64 bits of the operand are zero-extended (a negative value x
+    // becomes 2^64 + x) and reduced modulo the prime, so that
+    // i64.wrap_ff (ff.extend_i64 x) == x.
+    // Result is pushed to stack_ff
     FfExtendI64             = 87,
     // Bitwise XOR operation for field elements
     // stack_ff:0 contains rhs
@@ -2495,7 +2498,10 @@ where
             OpCode::FfExtendI64 => {
                 let value = vm.pop_i64()?;
 
-                let ff_value = FieldOps::from_le_bytes(&value.to_le_bytes()).unwrap();
+                // The 64 bits of the value are zero-extended and reduced
+                // modulo the prime. This is the inverse of i64.wrap_ff, which
+                // takes the low 64 bits of a field element.
+                let ff_value = ff.parse_le_bytes(&value.to_le_bytes())?;
 
                 vm.push_ff(ff_value);
 

@@ -348,7 +348,6 @@ pub enum Statement {
     Continue,
     FfMReturn { dst: I64Operand, src: I64Operand, size: I64Operand },
     FfReturn { value: FfExpr },
-    FfExtendI64 { value: I64Operand },
     FfMCall {
         name: String,
         args: Vec<CallArgument>,
@@ -420,6 +419,7 @@ pub enum FfExpr {
     Variable(String),
     Literal(BigUint),
     Load(I64Operand),
+    ExtendI64(I64Operand),
     Rem(Box<FfExpr>, Box<FfExpr>),
     Call {
         name: String,

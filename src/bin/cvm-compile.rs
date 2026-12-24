@@ -712,6 +712,10 @@ where
             operand_i64(ctx, idx);
             ctx.code.push(OpCode::FfLoad as u8);
         },
+        FfExpr::ExtendI64(value) => {
+            operand_i64(ctx, value);
+            ctx.code.push(OpCode::FfExtendI64 as u8);
+        },
         FfExpr::Lt(lhs, rhs) => {
             ff_expression(ctx, ff, rhs)?;
             ff_expression(ctx, ff, lhs)?;
@@ -1130,10 +1134,6 @@ where
         Statement::FfReturn { value } => {
             ff_expression(ctx, ff, value)?;
             ctx.code.push(OpCode::FfReturn as u8);
-        },
-        Statement::FfExtendI64 { value } => {
-            operand_i64(ctx, value);
-            ctx.code.push(OpCode::FfExtendI64 as u8);
         },
         Statement::FfMCall { name: function_name, args } => {
             // Emit the FfMCall opcode
@@ -1845,5 +1845,114 @@ x_11 = get_signal i64.16
         };
         let res = tp.get_total_size();
         assert_eq!(res, 3); // x[2] (2 elements) + y (1 element) = 3
+    }
+
+    // End-to-end helpers: CVM text -> parser -> compiler -> vm2.
+
+    const BN254_PRIME_STR: &str = "21888242871839275222246405745257275088548364400416034343698204186575808495617";
+
+    /// Builds a CVM program with the given functions and a single template
+    /// that has one output signal and the given body.
+    fn cvm_program(functions: &str, body: &str) -> String {
+        format!(
+            "%%prime {BN254_PRIME_STR}\n\n\
+             %%signals 2\n\n\
+             %%components_heap 1\n\n\
+             %%start T_0\n\n\
+             %%components implicit\n\n\
+             %%witness 0 1\n\n\
+             %%input 0\n\n\
+             {functions}\
+             %%template T_0 [ ff 0 ] [ ] [1] [ ]\n\
+             {body}")
+    }
+
+    fn compile_cvm(program: &str) -> Circuit<U254> {
+        let ast = parse(program)
+            .unwrap_or_else(|e| panic!("failed to parse CVM:\n{}", e));
+        let ff = Field::new(bn254_prime);
+        compile(&ff, &ast).unwrap()
+    }
+
+    /// Runs the circuit and returns the value of the output signal of the
+    /// main template.
+    fn run_circuit(circuit: &Circuit<U254>) -> Result<U254, String> {
+        let mut wtns: Vec<u8> = Vec::new();
+        calculate_witness_vm2(circuit, "{}".as_bytes(), &mut wtns)
+            .map_err(|e| e.to_string())?;
+        // The witness is [1, output]; values are 32 bytes long and are
+        // stored at the end of the wtns file.
+        let value = &wtns[wtns.len() - 32..];
+        Ok(<U254 as FieldOps>::from_le_bytes(value).unwrap())
+    }
+
+    /// Runs a template body that sets the output signal (signal 0).
+    fn run_ff(functions: &str, body: &str) -> Result<U254, String> {
+        run_circuit(&compile_cvm(&cvm_program(functions, body)))
+    }
+
+    /// Runs a template body that leaves its result in the i64 variable x_r.
+    /// The result goes through ff.extend_i64, which zero-extends the 64 bits
+    /// of the value, so it is read back from the low 8 bytes of the signal.
+    fn run_i64(functions: &str, body: &str) -> Result<i64, String> {
+        let body = format!(
+            "{body}x_out = ff.extend_i64 x_r\nset_signal i64.0 x_out\n");
+        let value = run_ff(functions, &body)?;
+        let bytes = FieldOps::to_le_bytes(&value);
+        assert!(bytes[8..].iter().all(|b| *b == 0), "result is wider than 64 bits");
+        Ok(i64::from_le_bytes(bytes[..8].try_into().unwrap()))
+    }
+
+    /// Evaluates `<op> a b` for a binary i64 operator. The operands are
+    /// built from non-negative literals as the CVM syntax has no negative
+    /// i64 literals.
+    fn i64_binop(op: &str, a: i64, b: i64) -> Result<i64, String> {
+        run_i64("", &format!("{}{}x_r = {op} x_a x_b\n", i64_var("x_a", a), i64_var("x_b", b)))
+    }
+
+    /// CVM code assigning the value to the i64 variable.
+    fn i64_var(name: &str, value: i64) -> String {
+        if value >= 0 {
+            format!("{name} = i64.{value}\n")
+        } else if value == i64::MIN {
+            format!("{name} = i64.sub i64.0 i64.{}\n{name} = i64.sub {name} i64.1\n", i64::MAX)
+        } else {
+            format!("{name} = i64.sub i64.0 i64.{}\n", -value)
+        }
+    }
+
+    #[test]
+    fn test_i64_test_helpers() {
+        // Sanity check of the helpers themselves with operators that exist
+        // on main.
+        assert_eq!(i64_binop("i64.sub", 7, 2), Ok(5));
+        assert_eq!(i64_binop("i64.sub", 2, 7), Ok(-5));
+        assert_eq!(i64_binop("i64.add", i64::MIN, 0), Ok(i64::MIN));
+        assert_eq!(i64_binop("i64.add", i64::MAX, 0), Ok(i64::MAX));
+    }
+
+    #[test]
+    fn test_ff_extend_i64() {
+        assert_eq!(
+            run_ff("", "x_0 = i64.7\nx_1 = ff.extend_i64 x_0\nset_signal i64.0 x_1\n"),
+            Ok(U254::from(7u64)));
+        // Literal operand, result used by another ff operation.
+        assert_eq!(
+            run_ff("", "x_1 = ff.extend_i64 i64.7\nx_2 = ff.add x_1 ff.2\nset_signal i64.0 x_2\n"),
+            Ok(U254::from(9u64)));
+        // A negative value is zero-extended: -3 becomes 2^64 - 3.
+        assert_eq!(
+            run_ff("", "x_0 = i64.sub i64.0 i64.3\nx_1 = ff.extend_i64 x_0\nset_signal i64.0 x_1\n"),
+            Ok(U254::from(u64::MAX - 2)));
+        // ff.extend_i64 is the inverse of i64.wrap_ff.
+        assert_eq!(
+            run_i64("", "x_0 = i64.sub i64.0 i64.3\nx_1 = ff.extend_i64 x_0\nx_r = i64.wrap_ff x_1\n"),
+            Ok(-3));
+    }
+
+    #[test]
+    fn test_ff_extend_i64_is_not_a_statement() {
+        let program = cvm_program("", "x_0 = i64.7\nff.extend_i64 x_0\n");
+        assert!(parse(&program).is_err());
     }
 }

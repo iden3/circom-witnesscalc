@@ -817,8 +817,6 @@ fn parse_statement(input: &mut &str) -> ModalResult<Statement> {
                 |(dst, src, addr, size)| Statement::FfMStoreFromCmpSignal { dst, src, addr, size }),
         "ff.return" => preceded(space1, parse_ff_expression)
             .map(|value| Statement::FfReturn { value }),
-        "ff.extend_i64" => preceded(space1, parse_i64_operand)
-            .map(|value| Statement::FfExtendI64 { value }),
         "ff.mcall" => {
             |i: &mut &str| {
                 // Parse the function name prefixed with $
@@ -874,6 +872,7 @@ fn parse_ff_expression(input: &mut &str) -> ModalResult<FfExpr> {
             "ff.eqz" => (preceded(space1, parse_ff_expr))
                 .map(|op1| FfExpr::FfEqz(Box::new(op1))),
             "ff.load" => preceded(space1, parse_i64_operand).map(FfExpr::Load),
+            "ff.extend_i64" => preceded(space1, parse_i64_operand).map(FfExpr::ExtendI64),
             "ff.lt" => (preceded(space1, parse_ff_expr), preceded(space1, parse_ff_expr))
                 .map(|(op1, op2)| FfExpr::Lt(Box::new(op1), Box::new(op2))),
             "ff.le" => (preceded(space1, parse_ff_expr), preceded(space1, parse_ff_expr))
