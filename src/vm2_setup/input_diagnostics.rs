@@ -1,3 +1,4 @@
+use crate::input_diagnostics::format_names_capped;
 use crate::vm2::{InputInfo, Type, TypeField, TypeFieldKind};
 
 /// Build the "unknown input signal ...; expected one of: ..." error.
@@ -17,7 +18,7 @@ fn format_input_names(input_infos: &[InputInfo]) -> String {
     }
     let mut names: Vec<&str> = input_infos.iter().map(|info| info.name.as_str()).collect();
     names.sort_unstable();
-    names.join(", ")
+    format_names_capped(&names)
 }
 
 /// Build the missing-input error, preferring a reconstructed path over a bare
@@ -211,4 +212,31 @@ fn calculate_bus_total_size_checked(bus_type: &Type, types: &[Type]) -> Option<u
     bus_type.fields.iter().try_fold(0usize, |acc, field| {
         acc.checked_add(calculate_field_total_size_checked(field, types)?)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input_diagnostics::MAX_LISTED_INPUT_NAMES;
+
+    #[test]
+    fn expected_input_names_are_capped() {
+        // Offsets leave signal 0 unowned, so the offset-based message is used.
+        let input_infos: Vec<InputInfo> = (0..MAX_LISTED_INPUT_NAMES + 3)
+            .map(|i| InputInfo {
+                name: format!("in{:03}", i),
+                offset: i + 1,
+                lengths: vec![],
+                type_id: None,
+            })
+            .collect();
+
+        let unknown = unknown_input_signal_message("x", &input_infos);
+        assert!(unknown.starts_with("unknown input signal x; expected one of: in000, in001, "));
+        assert!(unknown.ends_with("in019, ... and 3 more"));
+
+        let missing = missing_input_signal_message(0, &input_infos, &[]);
+        assert!(missing.starts_with("missing input signal at offset 0; expected one of: in000, "));
+        assert!(missing.ends_with("in019, ... and 3 more"));
+    }
 }
