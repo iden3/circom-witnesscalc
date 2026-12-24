@@ -1241,6 +1241,51 @@ mod tests {
         assert_eq!("unsupported prime notacurve: 129 bits", err.to_string());
     }
 
+    // Files written before the prime was stored in the metadata are bn128.
+    #[test]
+    fn test_graph_deserialization_no_stored_prime() {
+        let mut nodes = Nodes::new(bn254_prime, "bn128", VecNodes::new());
+        nodes.push(Node::Input(0));
+        let c = (&nodes.ff).parse_str("-1").unwrap();
+        nodes.const_node_idx_from_value(c);
+
+        let mut tmp = Vec::new();
+        serialize_witnesscalc_graph(&mut tmp, &nodes, &[1], &[], &[]).unwrap();
+
+        // The file ends with the metadata message and its 8-byte offset.
+        let md_offset_at = tmp.len() - 8;
+        let md_offset = LittleEndian::read_u64(&tmp[md_offset_at..]) as usize;
+        let mut md = crate::proto::GraphMetadata::decode_length_delimited(
+            &tmp[md_offset..md_offset_at]).unwrap();
+        assert!(md.prime.is_some());
+        md.prime = None;
+        md.prime_str = String::new();
+        tmp.truncate(md_offset);
+        md.encode_length_delimited(&mut tmp).unwrap();
+        tmp.extend_from_slice(&(md_offset as u64).to_le_bytes());
+
+        let (nodes_res, witness_signals_res, _) =
+            deserialize_witnesscalc_graph_from_bytes(&tmp).unwrap();
+        let nodes_res = nodes_res.as_any()
+            .downcast_ref::<Nodes<U254, VecNodes>>()
+            .expect("graph without a stored prime should be Nodes<U254, _>");
+        assert_eq!(&nodes, nodes_res);
+        assert_eq!(bn254_prime, nodes_res.prime());
+        assert_eq!("bn128", nodes_res.prime_str());
+        assert_eq!(vec![1], witness_signals_res);
+
+        // The name of another prime without the prime is not a legacy file.
+        tmp.truncate(md_offset);
+        md.prime_str = "bls12381".to_string();
+        md.encode_length_delimited(&mut tmp).unwrap();
+        tmp.extend_from_slice(&(md_offset as u64).to_le_bytes());
+        let err = match deserialize_witnesscalc_graph_from_bytes(&tmp) {
+            Ok(_) => panic!("expected an error for a missing bls12381 prime"),
+            Err(e) => e,
+        };
+        assert_eq!(std::io::ErrorKind::InvalidData, err.kind());
+    }
+
     #[test]
     fn test_serialization() {
 

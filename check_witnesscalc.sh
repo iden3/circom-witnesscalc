@@ -109,3 +109,25 @@ function circuit_is_excluded() {
 
 	return 1
 }
+
+# Download the ptau file from <url> to <path> unless a ptau file is there.
+# A file at <path> that is not a ptau file (a saved error page, an interrupted
+# download) is replaced if <replace_invalid> is 1 and is an error otherwise.
+ensure_ptau_file() {
+	local url="$1" path="$2" replace_invalid="$3"
+
+	if [ -f "$path" ]; then
+		if [ "$(head -c 4 "$path")" = "ptau" ]; then
+			return 0
+		fi
+		if [ "$replace_invalid" -ne 1 ]; then
+			echo -e "${RED}${path} is not a ptau file${NC}" >&2
+			return 1
+		fi
+		echo "$path is not a ptau file, downloading it again"
+	fi
+
+	echo "Downloading $url to $path"
+	# --fail: an error page must not be saved as the ptau file
+	curl -L --fail "$url" -o "${path}.part" && mv "${path}.part" "$path"
+}

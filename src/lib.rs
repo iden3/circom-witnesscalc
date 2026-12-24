@@ -124,7 +124,13 @@ pub unsafe extern "C" fn gw_calc_witness(
         libc::memcpy(*wtns_data, witness_data.as_ptr() as *const c_void, witness_data.len());
     }
 
-    prepare_status(status, GW_ERROR_CODE_ERROR, "test error");
+    if !status.is_null() {
+        // gw_free_status accepts a null error_msg.
+        unsafe {
+            (*status).code = GW_ERROR_CODE_OK;
+            (*status).error_msg = std::ptr::null_mut();
+        }
+    }
 
     0
 }
@@ -181,7 +187,7 @@ fn calc_witness_graph(
 
     let start = std::time::Instant::now();
     let (nodes, signals, input_info): (Box<dyn NodesInterface>, Vec<usize>, InputInfo) =
-        deserialize_witnesscalc_graph_from_bytes(graph_data).unwrap();
+        deserialize_witnesscalc_graph_from_bytes(graph_data)?;
     println!("Graph loaded in {:?}", start.elapsed());
 
     let start = std::time::Instant::now();
@@ -478,15 +484,15 @@ pub fn calc_witness_vm2_buf(
     let mut reader = std::io::Cursor::new(&compiled_bytecode);
     let inputs_reader = std::io::Cursor::new(
         inputs_json.as_bytes());
-    let prime = read_witnesscalc_vm2_header(&mut reader).unwrap();
+    let prime = read_witnesscalc_vm2_header(&mut reader)?;
     let mut witness_buf: Vec<u8> = Vec::new();
     if prime == num_bigint::BigUint::from_bytes_le(&bn254_prime.to_le_bytes_vec()) {
         let ff = Field::new(bn254_prime);
-        let circuit = deserialize_witnesscalc_vm2_body(&mut reader, ff).unwrap();
+        let circuit = deserialize_witnesscalc_vm2_body(&mut reader, ff)?;
         calculate_witness_vm2(&circuit, inputs_reader, &mut witness_buf)?;
     } else if prime == num_bigint::BigUint::from_bytes_le(&bls12381_prime.to_le_bytes_vec()) {
         let ff = Field::new(bls12381_prime);
-        let circuit = deserialize_witnesscalc_vm2_body(&mut reader, ff).unwrap();
+        let circuit = deserialize_witnesscalc_vm2_body(&mut reader, ff)?;
         calculate_witness_vm2(&circuit, inputs_reader, &mut witness_buf)?;
     } else {
         return Err("ERROR: Unsupported prime field".into());
@@ -552,8 +558,9 @@ fn witness<T: FieldOps>(
             let vec_witness: Vec<FieldElement<8>> = witness_signals
                 .iter()
                 .map(|a| {
-                    let a: [u8; 8] = a.to_le_bytes().try_into().unwrap();
-                    a.into()
+                    let mut bs = [0u8; 8];
+                    a.write_le_bytes(&mut bs);
+                    bs.into()
                 })
                 .collect();
             Ok(wtns_from_witness2(vec_witness, prime))
@@ -562,8 +569,9 @@ fn witness<T: FieldOps>(
             let vec_witness: Vec<FieldElement<32>> = witness_signals
                 .iter()
                 .map(|a| {
-                    let a: [u8; 32] = a.to_le_bytes().try_into().unwrap();
-                    a.into()
+                    let mut bs = [0u8; 32];
+                    a.write_le_bytes(&mut bs);
+                    bs.into()
                 })
                 .collect();
             Ok(wtns_from_witness2(vec_witness, prime))
@@ -700,5 +708,34 @@ mod tests {
             "2",
         ];
         assert_eq!(want, got);
+    }
+
+    // A .wcd the library can not load is an error for the caller: a panic
+    // would abort a process that calls through the C API.
+    #[test]
+    fn test_calc_witness_unsupported_prime() {
+        // 2^128 + 51 has 129 bits: no field type exists for it.
+        let prime = U254::from_str_radix(
+            "340282366920938463463374607431768211507", 10).unwrap();
+        let nodes = Nodes::new(prime, "notacurve", VecNodes::new());
+        let mut wcd = Vec::new();
+        serialize_witnesscalc_graph(&mut wcd, &nodes, &[], &[], &[]).unwrap();
+
+        let err = super::calc_witness("{}", &wcd).unwrap_err();
+        assert_eq!("unsupported prime notacurve: 129 bits", err.to_string());
+    }
+
+    #[test]
+    fn test_calc_witness_vm2_truncated() {
+        for prime in [
+            bn254_prime.to_le_bytes_vec(), bls12381_prime.to_le_bytes_vec()] {
+
+            let mut wcd = crate::storage::WITNESSCALC_CVM_MAGIC.to_vec();
+            assert!(super::calc_witness("{}", &wcd).is_err());
+
+            wcd.push(prime.len() as u8);
+            wcd.extend_from_slice(&prime);
+            assert!(super::calc_witness("{}", &wcd).is_err());
+        }
     }
 }

@@ -158,10 +158,9 @@ elif [ "$ptau_given" -eq 0 ]; then
 	ptau_path="${workdir}/$(basename "$ptau_url")"
 fi
 
-if [ "$use_snarkjs" -eq 1 ] && [ ! -f "$ptau_path" ]; then
-	echo "Downloading $ptau_url to $ptau_path"
-	# --fail: an error page must not be saved as the ptau file
-	curl -L --fail "$ptau_url" -o "$ptau_path"
+if [ "$use_snarkjs" -eq 1 ]; then
+	# Only the default file is replaced: a file given with -p is the user's.
+	ensure_ptau_file "$ptau_url" "$ptau_path" "$((1 - ptau_given))"
 fi
 
 if [ ${#library_paths[@]} -eq 0 ]; then

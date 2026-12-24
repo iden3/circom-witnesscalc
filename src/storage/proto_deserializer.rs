@@ -39,8 +39,14 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
     let md: crate::proto::GraphMetadata = read_message(&mut br)?;
 
     // Files written before the prime was stored in the metadata are bn128.
+    // The prime and its name were added to the format together, so a name
+    // of another prime without the prime itself is a broken file.
     let (prime_le, curve_name): (Vec<u8>, &str) = match &md.prime {
-        None => (FieldOps::to_le_bytes(&bn254_prime), "bn128"),
+        None if md.prime_str.is_empty() || md.prime_str == "bn128" =>
+            (FieldOps::to_le_bytes(&bn254_prime), "bn128"),
+        None => return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("prime {} is not stored in the graph", md.prime_str))),
         Some(p) => (p.value_le.clone(), md.prime_str.as_str()),
     };
 

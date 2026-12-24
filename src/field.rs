@@ -206,6 +206,10 @@ impl FieldOps for U64 {
         self.0.to_le_bytes().to_vec()
     }
 
+    fn write_le_bytes(&self, out: &mut [u8]) {
+        out.copy_from_slice(&self.0.to_le_bytes());
+    }
+
     #[inline]
     fn add_mod(self, rhs: Self, m: Self) -> Self {
         let sum = self.0.wrapping_add(rhs.0);
@@ -300,6 +304,11 @@ macro_rules! impl_field_ops_for_uint {
                 self.to_le_bytes_vec()
             }
 
+            fn write_le_bytes(&self, out: &mut [u8]) {
+                out.copy_from_slice(
+                    &<$t>::to_le_bytes::<{ <$t>::BYTES }>(self));
+            }
+
             #[inline]
             fn add_mod(self, rhs: Self, m: Self) -> Self {
                 <$t>::add_mod(self, rhs, m)
@@ -347,6 +356,9 @@ pub trait FieldOps: Sized + Copy + Zero + One + PartialEq + Sub<Output = Self>
     fn from_str(v: &str) -> Result<Self, Box<dyn std::error::Error>>;
     fn from_le_bytes(v: &[u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>>;
     fn to_le_bytes(&self) -> Vec<u8>;
+    /// Writes the value into `out` as little-endian bytes without a heap
+    /// allocation. Panics if `out` is not `Self::BYTES` long.
+    fn write_le_bytes(&self, out: &mut [u8]);
 
     fn add_mod(self, rhs: Self, m: Self) -> Self;
     fn mul_mod(self, rhs: Self, m: Self) -> Self;
@@ -518,7 +530,7 @@ impl<T: FieldOps> FieldOperations for &Field<T> {
 
     fn parse_le_bytes(&self, v: &[u8]) -> Result<Self::Type, Box<dyn std::error::Error + Sync + Send>> {
         let v = T::from_le_bytes(v)?;
-        if v > self.prime {
+        if v >= self.prime {
             Ok(v % self.prime)
         } else {
             Ok(v)
@@ -556,6 +568,9 @@ impl<T: FieldOps> FieldOperations for &Field<T> {
             Operation::Sub => self.sub(a, b),
             Operation::Pow => self.pow(a, b),
             Operation::Idiv => self.idiv(a, b),
+            // The graph evaluates both sides of a ternary, so the side that
+            // is not selected may take a remainder by zero.
+            Operation::Mod if b.is_zero() => T::zero(),
             Operation::Mod => self.modulo(a, b),
             Operation::Eq => self.eq(a, b),
             Operation::Neq => self.neq(a, b),
@@ -1730,5 +1745,31 @@ mod tests {
         assert_eq!(32, bytes.len());
         assert_eq!(minus_one, ff.parse_le_bytes(&bytes).unwrap());
         assert_eq!(u255("1"), ff.parse_le_bytes(&[1u8]).unwrap());
+        // The modulus itself is not a canonical element: it is zero.
+        let bytes = FieldOps::to_le_bytes(&bls12381_prime);
+        assert_eq!(U255::ZERO, ff.parse_le_bytes(&bytes).unwrap());
+    }
+
+    #[test]
+    fn test_modulo_by_zero() {
+        let ff = Field::new(bls12381_prime);
+        assert_eq!(U255::ZERO, (&ff).op_duo(Operation::Mod, u255("7"), U255::ZERO));
+        assert_eq!(u255("1"), (&ff).op_duo(Operation::Mod, u255("7"), u255("3")));
+        let ff = Field::new(U64(0xFFFFFFFF00000001));
+        assert_eq!(U64(0), (&ff).op_duo(Operation::Mod, U64(7), U64(0)));
+        assert_eq!(U64(1), (&ff).op_duo(Operation::Mod, U64(7), U64(3)));
+    }
+
+    #[test]
+    fn test_write_le_bytes() {
+        let minus_one = bls12381_prime - u255("1");
+        let mut bs = [0u8; 32];
+        minus_one.write_le_bytes(&mut bs);
+        assert_eq!(FieldOps::to_le_bytes(&minus_one), bs);
+
+        let x = U64(0x0102030405060708);
+        let mut bs = [0u8; 8];
+        x.write_le_bytes(&mut bs);
+        assert_eq!(FieldOps::to_le_bytes(&x), bs);
     }
 }

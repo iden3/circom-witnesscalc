@@ -475,19 +475,15 @@ fn collect_branch_stores_from_branch<T: FieldOps + 'static, NS: NodesStorage + '
                 if_vars.keys().copied().collect();
             var_keys.extend(else_vars.keys().copied());
             for var_idx in var_keys {
-                let base_value = cmp.vars[var_idx].as_ref().unwrap_or_else(|| panic!(
+                // The value from before the branch is needed only for a side
+                // that does not assign the variable.
+                let prev = || cmp.vars[var_idx].clone().unwrap_or_else(|| panic!(
                     "variable #{} is not set before ternary operation: {}",
-                    var_idx, call_stack.join(" -> "))).clone();
-                let if_value = if if_vars.contains_key(&var_idx) {
-                    if_vars.get(&var_idx).unwrap().clone()
-                } else {
-                    base_value.clone()
-                };
-                let else_value = if else_vars.contains_key(&var_idx) {
-                    else_vars.get(&var_idx).unwrap().clone()
-                } else {
-                    base_value.clone()
-                };
+                    var_idx, call_stack.join(" -> ")));
+                let if_value = if_vars.get(&var_idx).cloned()
+                    .unwrap_or_else(prev);
+                let else_value = else_vars.get(&var_idx).cloned()
+                    .unwrap_or_else(prev);
                 let final_value = {
                     let if_node = node_from_var(&if_value, ctx.nodes);
                     let else_node = node_from_var(&else_value, ctx.nodes);
@@ -1372,15 +1368,12 @@ fn run_function<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     fn_vars: &mut Vec<Option<Var<T>>>,
     call_stack: &[String]) -> FnReturn<T> {
 
-    if fn_name.starts_with("sqrt") {
+    let f = find_function(fn_name, ctx.functions);
+    // fn_name is the header (`sqrt_0`): a prefix test on it would also
+    // replace functions like `sqrtOffset`.
+    if f.name == "sqrt" {
         return run_builtin_sqrt(ctx, fn_vars, call_stack);
     }
-
-    // for i in functions {
-    //     println!("Function: {} {}", i.header, i.name);
-    // }
-
-    let f = find_function(fn_name, ctx.functions);
     let mut start: Option<Instant> = None;
     if ctx.print_debug {
         start = Some(Instant::now());
