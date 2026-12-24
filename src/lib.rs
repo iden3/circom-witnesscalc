@@ -347,8 +347,10 @@ impl<T: FieldOps> GraphCacheValues<T> {
         buf.extend_from_slice(WITNESS_CACHE_VERSION);
         buf.write_u32::<LittleEndian>(T::BYTES as u32)?;
         buf.write_u32::<LittleEndian>(prime_bytes.len() as u32)?;
-        buf.write_u32::<LittleEndian>(node_values.len() as u32)?;
-        buf.write_u32::<LittleEndian>(inputs.len() as u32)?;
+        buf.write_u32::<LittleEndian>(u32::try_from(node_values.len())
+            .map_err(|_| anyhow!("Too many graph nodes for the witness cache format"))?)?;
+        buf.write_u32::<LittleEndian>(u32::try_from(inputs.len())
+            .map_err(|_| anyhow!("Too many inputs for the witness cache format"))?)?;
         buf.extend_from_slice(graph_hash);
         buf.extend_from_slice(prime_bytes);
         for value in node_values {
@@ -412,26 +414,52 @@ impl<T: FieldOps> GraphCacheValues<T> {
             return Err(anyhow!(
                 "Witness cache was generated for a different circuit graph (.wcd hash mismatch)").into());
         }
+        if prime_len != expected_prime.len() {
+            return Err(anyhow!("Witness cache field prime mismatch").into());
+        }
         let mut prime_bytes = vec![0u8; prime_len];
         cursor.read_exact(&mut prime_bytes)?;
         if prime_bytes != expected_prime {
             return Err(anyhow!("Witness cache field prime mismatch").into());
         }
+        // The counts are equal to the ones of the loaded graph at this point.
+        // Check the file holds exactly that many values before allocating.
+        let want_len = stored_nodes.checked_add(stored_inputs)
+            .and_then(|n| n.checked_mul(field_bytes))
+            .and_then(|n| n.checked_add(cursor.position() as usize));
+        if want_len != Some(data.len()) {
+            return Err(anyhow!(
+                "Witness cache file is truncated or has trailing data (expected {:?} bytes, got {})",
+                want_len, data.len()).into());
+        }
         let mut node_values = Vec::with_capacity(stored_nodes);
         let mut buf = vec![0u8; field_bytes];
         for _ in 0..stored_nodes {
             cursor.read_exact(&mut buf)?;
+            if !le_bytes_lt(&buf, &prime_bytes) {
+                return Err(anyhow!("Witness cache contains a value that is not a field element").into());
+            }
             let value = T::from_le_bytes(&buf).map_err(|e| -> Box<dyn std::error::Error> { e })?;
             node_values.push(value);
         }
         let mut inputs = Vec::with_capacity(stored_inputs);
         for _ in 0..stored_inputs {
             cursor.read_exact(&mut buf)?;
+            if !le_bytes_lt(&buf, &prime_bytes) {
+                return Err(anyhow!("Witness cache contains a value that is not a field element").into());
+            }
             let value = T::from_le_bytes(&buf).map_err(|e| -> Box<dyn std::error::Error> { e })?;
             inputs.push(value);
         }
         Ok(Self { inputs, node_values })
     }
+}
+
+// Compares two little-endian encoded numbers of the same byte length.
+// The check is done on bytes before the conversion to a field type because
+// the conversion may panic for a value that does not fit the type.
+fn le_bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().rev().lt(b.iter().rev())
 }
 
 fn evaluate_with_cache<T: FieldOps, F: FieldOperations<Type = T>, NS: NodesStorage>(

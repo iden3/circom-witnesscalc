@@ -5,6 +5,11 @@ use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 
+// Upper bound for the field element size in bytes read from a wtns header.
+const MAX_FIELD_SIZE: usize = 1024;
+// Upper bound for the number of witness values allocated ahead of reading.
+const MAX_PREALLOC_VALUES: usize = 1 << 16;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 2 {
@@ -129,6 +134,9 @@ fn read_header<R: Read>(reader: &mut R) -> Result<HeaderInfo, Box<dyn std::error
     }
     let _section_size = reader.read_u64::<LittleEndian>()?;
     let field_size = reader.read_u32::<LittleEndian>()? as usize;
+    if field_size == 0 || field_size > MAX_FIELD_SIZE {
+        return Err(format!("Unsupported wtns field size: {}", field_size).into());
+    }
     let mut prime = vec![0u8; field_size];
     reader.read_exact(&mut prime)?;
     let witness_len = reader.read_u32::<LittleEndian>()? as usize;
@@ -149,7 +157,9 @@ fn read_witness_section<R: Read>(
         return Err("Expected witness section".into());
     }
     let _section_size = reader.read_u64::<LittleEndian>()?;
-    let mut values = Vec::with_capacity(witness_len);
+    // witness_len comes from the file, do not pre-allocate more than a
+    // bounded amount before the values are actually read.
+    let mut values = Vec::with_capacity(witness_len.min(MAX_PREALLOC_VALUES));
     for _ in 0..witness_len {
         let mut buf = vec![0u8; field_size];
         reader.read_exact(&mut buf)?;
@@ -227,7 +237,8 @@ fn apply_diff_entry(
     witness: &mut WitnessFile,
     entry: DiffEntry,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let end = entry.offset + entry.values.len();
+    let end = entry.offset.checked_add(entry.values.len())
+        .ok_or("Diff entry offset overflow")?;
     if end > witness.values.len() {
         return Err("Diff entry exceeds witness length".into());
     }
