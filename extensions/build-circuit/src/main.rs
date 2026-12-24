@@ -1923,8 +1923,13 @@ where
                 call_stack) {
 
                 for i in &loop_bucket.body {
-                    process_function_instruction(
+                    // A return inside the loop body terminates the loop
+                    // and the function
+                    let r = process_function_instruction(
                         ctx, i, fn_vars, call_stack, pending_returns);
+                    if r.is_some() {
+                        return r;
+                    }
                 }
             };
             None
