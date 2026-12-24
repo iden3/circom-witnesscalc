@@ -857,6 +857,7 @@ where
             template_id,
             signal_offset,
             number_of_inputs: tmpl.number_of_inputs,
+            has_run: false,
             component_offset,
             vars: vec![None; tmpl.var_stack_depth],
             subcomponents: Vec::with_capacity(tmpl.number_of_components),
@@ -2115,6 +2116,8 @@ struct ComponentInstance<T: FieldOps> {
     template_id: usize,
     signal_offset: usize,
     number_of_inputs: usize,
+    // true once run_template was called for this component
+    has_run: bool,
     component_offset: usize, // global component index
     vars: Vec<Option<Var<T>>>,
     subcomponents: Vec<Option<ComponentInstance<T>>>,
@@ -2528,6 +2531,11 @@ fn run_template<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     cmp: &mut ComponentInstance<T>) {
 
     let tmpl = &ctx.templates[cmp.template_id];
+
+    assert!(
+        !cmp.has_run, "template {}_{} is run twice for the same component: {}",
+        tmpl.name, tmpl.id, call_stack.join(" -> "));
+    cmp.has_run = true;
 
     let tmpl_name: String = format!("{}_{}", tmpl.name, tmpl.id);
     let mut call_stack = call_stack.to_owned();
@@ -3071,7 +3079,19 @@ where
     };
 
     if run_component {
-        run_template(ctx, call_stack, sub_cmp)
+        if sub_cmp.has_run {
+            // A zero-length store does not change number_of_inputs, so it
+            // can ask to run a component that has already been run: either
+            // on creation (the zero-length array is its only input) or by
+            // the store of its last non-empty input. Anything else setting
+            // an input of a component that has already run is a bug.
+            assert!(
+                src_node_idxs.is_empty(),
+                "subcomponent {} input is set after the subcomponent has run: {}",
+                subcomponent_idx, call_stack.join(" -> "));
+        } else {
+            run_template(ctx, call_stack, sub_cmp)
+        }
     }
 }
 
