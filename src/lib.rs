@@ -323,6 +323,16 @@ fn calc_value_len(v: &serde_json::Value) -> usize {
     }
 }
 
+// The legacy VM, the only user of the U256 inputs, works over bn128 only.
+// The value is reduced mod p, as circom does with an input of any size.
+fn parse_bn254_input(key: &str, v: &str) -> Result<U256, Error> {
+    let ff = Field::new(bn254_prime);
+    let v = (&ff).parse_str(v)
+        .map_err(|e| Error::InputsUnmarshal(format!(
+            "invalid value of signal {}: {}", key, e)))?;
+    Ok(U256::from(v))
+}
+
 fn flatten_value(
     key: &str,
     v: &serde_json::Value,
@@ -330,14 +340,14 @@ fn flatten_value(
 
     match v {
         serde_json::Value::String(s) => {
-            vals.push(U256::from_str_radix(s.as_str(),10)?);
+            vals.push(parse_bn254_input(key, s)?);
         }
         serde_json::Value::Number(n) => {
-            vals.push(U256::from(
-                n.as_u64()
-                    .ok_or(Error::InputsUnmarshal(format!(
-                        "signal value is not a positive integer: {}",
-                        key).to_string()))?));
+            if !n.is_u64() && !n.is_i64() {
+                return Err(Error::InputsUnmarshal(format!(
+                    "signal value is not an integer: {}", key)));
+            }
+            vals.push(parse_bn254_input(key, &n.to_string())?);
         }
         serde_json::Value::Array(arr) => {
             for (idx, nested) in arr.iter().enumerate() {
@@ -378,11 +388,10 @@ fn flatten_array<T: FieldOps>(
             vals.push(i);
         }
         serde_json::Value::Number(n) => {
-            if !n.is_u64() {
-                return Err(anyhow!("signal value is not a positive integer: {}", key).into());
+            if !n.is_u64() && !n.is_i64() {
+                return Err(anyhow!("signal value is not an integer: {}", key).into());
             }
-            let n = n.as_u64().unwrap().to_string();
-            let i = ff.parse_str(&n)?;
+            let i = ff.parse_str(&n.to_string())?;
             vals.push(i);
         }
         serde_json::Value::Array(arr) => {
@@ -402,7 +411,8 @@ fn flatten_array<T: FieldOps>(
 }
 
 pub fn deserialize_inputs(inputs_data: &[u8]) -> Result<HashMap<String, Vec<U256>>, Error> {
-    let v: serde_json::Value = serde_json::from_slice(inputs_data).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(inputs_data)
+        .map_err(|e| Error::InputsUnmarshal(e.to_string()))?;
 
     let map = if let serde_json::Value::Object(map) = v {
         map
@@ -619,6 +629,31 @@ mod tests {
         }
     }
 
+    // Inputs of the legacy VM are reduced mod the bn128 prime.
+    #[test]
+    fn test_deserialize_inputs_reduces() {
+        let data = r#"
+    {
+        "a": ["21888242871839275222246405745257275088548364400416034343698204186575808495617",
+              "21888242871839275222246405745257275088548364400416034343698204186575808495618",
+              "115792089237316195423570985008687907853269984665640564039457584007913129639941",
+              "-1", -3, 5]
+    }
+    "#;
+        let inputs = super::deserialize_inputs(data.as_bytes()).unwrap();
+        let want = vec![
+            uint!(0_U256), uint!(1_U256),
+            uint!(6350874878119819312338956282401532410528162663560392320966563075034087161856_U256),
+            uint!(21888242871839275222246405745257275088548364400416034343698204186575808495616_U256),
+            uint!(21888242871839275222246405745257275088548364400416034343698204186575808495614_U256),
+            uint!(5_U256)];
+        assert_eq!(Some(&want), inputs.get("a"));
+
+        for data in [r#"{"a": "abc"}"#, r#"{"a": 1.5}"#, r#"{"a": null}"#, r#"{"a": "#] {
+            assert!(super::deserialize_inputs(data.as_bytes()).is_err(), "{}", data);
+        }
+    }
+
     #[test]
     fn test_ok2() {
         let i: InputNode = InputNode {
@@ -644,6 +679,15 @@ mod tests {
             U254::from(2),
             U254::from(3)]);
         assert_eq!(res, want);
+
+        // any size and sign, reduced mod p
+        let data = r#"{"v":["-1", -3, "115792089237316195423570985008687907853269984665640564039457584007913129639941"]}"#;
+        let ff = Field::new(crate::field::U64::new(18446744069414584321));
+        let res = super::deserialize_and_flatten_inputs::<crate::field::U64>(data.as_bytes(), &ff).unwrap();
+        assert_eq!(res.get("v"), Some(&vec![
+            crate::field::U64::new(18446744069414584320),
+            crate::field::U64::new(18446744069414584318),
+            crate::field::U64::new(4294967300)]));
     }
 
     // The whole graph path for a prime other than bn128: build a graph over
