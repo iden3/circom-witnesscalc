@@ -1,6 +1,6 @@
 pragma circom 2.0.0;
 
-//witnesscalc:enabled graph
+//witnesscalc:enabled graph vm
 
 // Regression test: a variable declared inside one side of a
 // signal-dependent branch of a function. It has no value on the other

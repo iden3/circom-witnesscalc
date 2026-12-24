@@ -1,6 +1,6 @@
 pragma circom 2.0.0;
 
-//witnesscalc:enabled graph
+//witnesscalc:enabled graph vm
 
 // Regression test: return statements under signal-dependent conditions in
 // a function. An earlier return has to win over a later one, a return in

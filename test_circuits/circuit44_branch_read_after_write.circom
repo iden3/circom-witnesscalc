@@ -1,6 +1,6 @@
 pragma circom 2.0.0;
 
-//witnesscalc:enabled graph
+//witnesscalc:enabled graph vm
 
 // Regression test: a variable that is assigned and then read in the same
 // side of a branch on a signal-dependent condition in a template. The read

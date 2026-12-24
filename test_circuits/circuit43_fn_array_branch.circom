@@ -1,6 +1,6 @@
 pragma circom 2.0.0;
 
-//witnesscalc:enabled graph
+//witnesscalc:enabled graph vm
 
 // Regression test: arrays in signal-dependent branches of a function,
 // as in mod_inv and long_sub_mod_p of circom-ecdsa's bigint_func.circom.

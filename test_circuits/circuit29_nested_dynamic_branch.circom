@@ -1,5 +1,7 @@
 pragma circom 2.0.0;
 
+//witnesscalc:enabled graph vm
+
 // Regression test: a signal-dependent (dynamic) if/else whose branch is
 // more than one instruction - specifically an assignment followed by a
 // nested dynamic if/else, matching passport-zk-circuits' short_div_norm:

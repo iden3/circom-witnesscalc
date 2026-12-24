@@ -1,6 +1,6 @@
 pragma circom 2.0.0;
 
-//witnesscalc:enabled graph
+//witnesscalc:enabled graph vm
 
 // Regression test: a return statement inside a loop in a function must
 // terminate the loop and the function. It used to be ignored, so the
