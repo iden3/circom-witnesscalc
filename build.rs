@@ -7,7 +7,12 @@ fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=protos/messages.proto");
     prost_build::compile_protos(&["protos/messages.proto"], empty_array)?;
     println!("cargo:rerun-if-changed=protos/vm.proto");
-    prost_build::compile_protos(&["protos/vm.proto"], empty_array)?;
+    // BTreeMap for the map fields of VmMd (inputs, io_map): a HashMap is
+    // written in a different order on each run, so the same circuit would
+    // compile to different files.
+    prost_build::Config::new()
+        .btree_map([".circom_witnesscalc.proto.vm.VmMd"])
+        .compile_protos(&["protos/vm.proto"], empty_array)?;
 
     if let Ok(target_os) = std::env::var("CARGO_CFG_TARGET_OS") {
         if target_os == "android" {

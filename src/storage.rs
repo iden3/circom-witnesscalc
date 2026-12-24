@@ -298,7 +298,7 @@ pub fn serialize_witnesscalc_vm(
                         .expect("signals length is too large"),
                 },
             )
-        }).collect::<HashMap<String, SignalDescription>>();
+        }).collect::<BTreeMap<String, SignalDescription>>();
 
     w.write_all(WITNESSCALC_VM_MAGIC).unwrap();
 
@@ -1369,6 +1369,36 @@ mod tests {
         // println!("{:?}", cs2);
 
         assert_eq!(format!("{:?}", cs), format!("{:?}", cs2));
+    }
+
+    // The inputs and the io_map are protobuf maps. They must be written in
+    // the same order each time, otherwise compiling a circuit twice gives two
+    // different files.
+    #[test]
+    fn test_serialization_is_deterministic() {
+        let mut io_map = TemplateInstanceIOMap::new();
+        for i in 0..16 {
+            io_map.insert(
+                i, vec![IODef { code: i, offset: i + 1, lengths: vec![i + 2] }]);
+        }
+        let cs = CompiledCircuit {
+            main_template_id: 0,
+            templates: vec![],
+            functions: vec![],
+            signals_num: 3,
+            constants: vec![],
+            inputs: (0..16).map(|i| (format!("inp{}", i), i, 1)).collect(),
+            witness_signals: vec![1, 2, 3],
+            io_map,
+        };
+
+        let mut want: Vec<u8> = Vec::new();
+        serialize_witnesscalc_vm(&mut want, &cs).unwrap();
+        for _ in 0..8 {
+            let mut buf: Vec<u8> = Vec::new();
+            serialize_witnesscalc_vm(&mut buf, &cs).unwrap();
+            assert_eq!(want, buf);
+        }
     }
 
     #[test]
