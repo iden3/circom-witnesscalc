@@ -522,17 +522,17 @@ where
             operand_i64(ctx, arg);
             ctx.code.push(OpCode::OpI64BNot as u8);
         }
-        I64Expr::BXor(rhs, lhs) => {
+        I64Expr::BXor(lhs, rhs) => {
             i64_expression(ctx, ff, rhs)?;
             i64_expression(ctx, ff, lhs)?;
             ctx.code.push(OpCode::OpI64BXor as u8);
         }
-        I64Expr::BOr(rhs, lhs) => {
+        I64Expr::BOr(lhs, rhs) => {
             i64_expression(ctx, ff, rhs)?;
             i64_expression(ctx, ff, lhs)?;
             ctx.code.push(OpCode::OpI64BOr as u8);
         }
-        I64Expr::BAnd(rhs, lhs) => {
+        I64Expr::BAnd(lhs, rhs) => {
             i64_expression(ctx, ff, rhs)?;
             i64_expression(ctx, ff, lhs)?;
             ctx.code.push(OpCode::OpI64BAnd as u8);
@@ -2224,5 +2224,122 @@ i64.mreturn i64.3 i64.0 i64.3
         assert_eq!(i64_binop("i64.or", 7, 0), Ok(1));
         assert_eq!(i64_binop("i64.or", 0, -7), Ok(1));
         assert_eq!(i64_binop("i64.or", 0, 0), Ok(0));
+    }
+
+    #[test]
+    fn test_i64_bitwise() {
+        assert_eq!(i64_binop("i64.band", 12, 10), Ok(8));
+        assert_eq!(i64_binop("i64.band", 2, 5), Ok(0));
+        assert_eq!(i64_binop("i64.band", -1, 7), Ok(7));
+        assert_eq!(i64_binop("i64.band", -8, -3), Ok(-8));
+
+        assert_eq!(i64_binop("i64.bor", 12, 10), Ok(14));
+        assert_eq!(i64_binop("i64.bor", 2, 5), Ok(7));
+        assert_eq!(i64_binop("i64.bor", -8, 3), Ok(-5));
+
+        assert_eq!(i64_binop("i64.bxor", 12, 10), Ok(6));
+        assert_eq!(i64_binop("i64.bxor", 7, 7), Ok(0));
+        assert_eq!(i64_binop("i64.bxor", -1, 7), Ok(-8));
+
+        assert_eq!(run_i64("", "x_r = i64.bnot i64.0\n"), Ok(-1));
+        assert_eq!(run_i64("", "x_0 = i64.7\nx_r = i64.bnot x_0\n"), Ok(-8));
+        assert_eq!(
+            run_i64("", &format!("{}x_r = i64.bnot x_0\n", i64_var("x_0", -8))),
+            Ok(7));
+        assert_eq!(
+            run_i64("", &format!("{}x_r = i64.bnot x_0\n", i64_var("x_0", i64::MIN))),
+            Ok(i64::MAX));
+    }
+
+    #[test]
+    fn test_i64_neq() {
+        assert_eq!(i64_binop("i64.neq", 7, 2), Ok(1));
+        assert_eq!(i64_binop("i64.neq", 2, 7), Ok(1));
+        assert_eq!(i64_binop("i64.neq", 7, 7), Ok(0));
+        assert_eq!(i64_binop("i64.neq", -7, 7), Ok(1));
+        assert_eq!(i64_binop("i64.neq", -7, -7), Ok(0));
+        assert_eq!(run_i64("", "x_r = i64.neq i64.3 i64.3\n"), Ok(0));
+        assert_eq!(run_i64("", "x_r = i64.neq i64.3 i64.4\n"), Ok(1));
+        // The result can be used as a condition
+        let body = "x_0 = i64.3
+x_r = i64.10
+i64.if i64.neq x_0 i64.4
+x_r = i64.20
+end
+";
+        assert_eq!(run_i64("", body), Ok(20));
+    }
+
+    #[test]
+    fn test_compile_new_i64_operations() {
+        // Checks the code emitted for every new operation: the right operand
+        // of a binary operation is pushed first, the left one is on top of
+        // the stack.
+        let functions = "%%function f_0 [i64] [ i64 0]
+x_0 = i64.load i64.0
+i64.mreturn i64.0 i64.1 i64.2
+i64.return x_0
+
+";
+        let body = "x_a = i64.7
+x_b = i64.2
+x_r = i64.div x_a x_b
+x_r = i64.rem x_a x_b
+x_r = i64.pow x_a x_b
+x_r = i64.shl x_a x_b
+x_r = i64.shr x_a x_b
+x_r = i64.and x_a x_b
+x_r = i64.or x_a x_b
+x_r = i64.band x_a x_b
+x_r = i64.bor x_a x_b
+x_r = i64.bxor x_a x_b
+x_r = i64.bnot x_a
+x_r = i64.neq x_a x_b
+i64.store x_a x_b
+x_f = ff.extend_i64 x_a
+";
+        let circuit = compile_cvm(&cvm_program(functions, body));
+
+        let ops = |code: &[u8], ff_names: &Vec<String>, i64_names: &Vec<String>| -> Vec<String> {
+            capture_disassembly("T", code, ff_names, i64_names)
+                .lines()
+                .map(|l| l.split_once("] ").unwrap().1.to_string())
+                .collect()
+        };
+
+        let t = &circuit.templates[0];
+        let got = ops(&t.code, &t.ff_variable_names, &t.i64_variable_names);
+        let mut want: Vec<String> = vec![
+            "PushI64: 7", "StoreVariableI64: 0 (x_a)",
+            "PushI64: 2", "StoreVariableI64: 1 (x_b)",
+        ].into_iter().map(String::from).collect();
+        for op in [
+            "OpI64Div", "OpI64Rem", "OpI64Pow", "OpI64Shl", "OpI64Shr",
+            "OpI64And", "OpI64Or", "OpI64BAnd", "OpI64BOr", "OpI64BXor",
+        ] {
+            want.push("LoadVariableI64: 1 (x_b)".to_string());
+            want.push("LoadVariableI64: 0 (x_a)".to_string());
+            want.push(op.to_string());
+            want.push("StoreVariableI64: 2 (x_r)".to_string());
+        }
+        want.extend([
+            "LoadVariableI64: 0 (x_a)", "OpI64BNot", "StoreVariableI64: 2 (x_r)",
+            "LoadVariableI64: 1 (x_b)", "LoadVariableI64: 0 (x_a)", "OpI64Neq",
+            "StoreVariableI64: 2 (x_r)",
+            // i64.store x_a x_b: the value (x_b), then the address (x_a)
+            "LoadVariableI64: 1 (x_b)", "LoadVariableI64: 0 (x_a)", "I64Store",
+            "LoadVariableI64: 0 (x_a)", "FfExtendI64", "StoreVariableFf: 0 (x_f)",
+        ].into_iter().map(String::from));
+        assert_eq!(got, want);
+
+        let f = &circuit.functions[0];
+        let got = ops(&f.code, &f.ff_variable_names, &f.i64_variable_names);
+        let want = vec![
+            "PushI64: 0", "I64Load", "StoreVariableI64: 0 (x_0)",
+            // i64.mreturn <dst> <src> <size>: the size is on top of the stack
+            "PushI64: 0", "PushI64: 1", "PushI64: 2", "I64MReturn",
+            "LoadVariableI64: 0 (x_0)", "I64Return",
+        ];
+        assert_eq!(got, want);
     }
 }
