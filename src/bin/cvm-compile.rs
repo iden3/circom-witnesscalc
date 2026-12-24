@@ -2208,4 +2208,21 @@ i64.mreturn i64.3 i64.0 i64.3
         assert_eq!(i64_binop("i64.shl", -1, 1), Ok(-2));
         assert_eq!(i64_binop("i64.shr", i64::MIN, 63), Ok(-1));
     }
+
+    #[test]
+    fn test_i64_and_or_are_logical() {
+        // 2 and 5 have no common bits: a bitwise AND would give 0
+        assert_eq!(i64_binop("i64.and", 2, 5), Ok(1));
+        assert_eq!(i64_binop("i64.and", 5, 2), Ok(1));
+        assert_eq!(i64_binop("i64.and", -1, 7), Ok(1));
+        assert_eq!(i64_binop("i64.and", 7, 0), Ok(0));
+        assert_eq!(i64_binop("i64.and", 0, 7), Ok(0));
+        assert_eq!(i64_binop("i64.and", 0, 0), Ok(0));
+
+        // A bitwise OR would give 7
+        assert_eq!(i64_binop("i64.or", 2, 5), Ok(1));
+        assert_eq!(i64_binop("i64.or", 7, 0), Ok(1));
+        assert_eq!(i64_binop("i64.or", 0, -7), Ok(1));
+        assert_eq!(i64_binop("i64.or", 0, 0), Ok(0));
+    }
 }

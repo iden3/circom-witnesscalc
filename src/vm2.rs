@@ -179,15 +179,19 @@ pub enum OpCode {
     // Result (left / right, truncated towards zero) is pushed to stack_i64
     // Errors: division by zero, overflow (i64::MIN / -1)
     OpI64Div             = 74,
-    // Bitwise AND (i64.and)
-    // stack_i64:0  contains right operand
-    // stack_i64:-1 contains left operand
-    // Result (left & right) pushed to stack_i64
+    // Logical AND (i64.and), the i64 counterpart of ff.and (OpAnd).
+    // For the bitwise AND see OpI64BAnd (i64.band).
+    // stack_i64:0  contains left operand
+    // stack_i64:-1 contains right operand
+    // Result pushed to stack_i64 (1 if both operands are not zero,
+    // 0 otherwise)
     OpI64And             = 75,
-    // Bitwise OR (i64.or)
-    // stack_i64:0  contains right operand
-    // stack_i64:-1 contains left operand
-    // Result (left | right) is pushed to stack_i64
+    // Logical OR (i64.or), the i64 counterpart of ff.or (OpOr).
+    // For the bitwise OR see OpI64BOr (i64.bor).
+    // stack_i64:0  contains left operand
+    // stack_i64:-1 contains right operand
+    // Result pushed to stack_i64 (1 if any of the operands is not zero,
+    // 0 otherwise)
     OpI64Or             = 76,
     // Integer exponentiation (i64.pow)
     // stack_i64:0  contains left operand  (base)
@@ -2193,12 +2197,12 @@ where
             OpCode::OpI64And => {
                 let lhs = vm.pop_i64()?;
                 let rhs = vm.pop_i64()?;
-                vm.push_i64(lhs & rhs);
+                vm.push_i64(if lhs != 0 && rhs != 0 { 1 } else { 0 });
             }
             OpCode::OpI64Or => {
                 let lhs = vm.pop_i64()?;
                 let rhs = vm.pop_i64()?;
-                vm.push_i64(lhs | rhs);
+                vm.push_i64(if lhs != 0 || rhs != 0 { 1 } else { 0 });
             }
             OpCode::OpI64Shl => {
                 let value = vm.pop_i64()?;
