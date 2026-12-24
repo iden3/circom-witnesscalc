@@ -1525,7 +1525,9 @@ where
                         for i in 0..n {
                             result.push(match fn_vars[var_idx+i] {
                                 Some(ref v) => v.clone(),
-                                None => panic!("variable is not set yet"),
+                                None => panic!(
+                                    "variable #{} is not set yet: {}",
+                                    var_idx + i, call_stack.join(" -> ")),
                             });
                         };
                         result
@@ -1582,7 +1584,9 @@ fn calc_function_expression<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                             });
                         match fn_vars[var_idx] {
                             Some(ref v) => v.clone(),
-                            None => panic!("variable is not set yet"),
+                            None => panic!(
+                                "variable #{} is not set yet: {}",
+                                var_idx, call_stack.join(" -> ")),
                         }
                     }
                     LocationRule::Mapped { .. } => {
@@ -1743,22 +1747,21 @@ fn calc_return_load_idx<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 // value is the same on both sides, keep it as-is; where the branches
 // disagree, build a TernCond over the two values. Both sides started from
 // the same variables, fn_vars holds the else-branch's ones.
+//
+// A variable that is set on one side only was not set before the branch,
+// so it is declared inside of that side (a declaration always sets the
+// variable, to zero when it has no initial value) and is out of scope
+// after the branch. It is left unset: reading it panics.
 fn merge_ternary_fn_vars<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     ctx: &mut BuildCircuitContext<T, NS>, cond_node_idx: usize,
-    vars_after_if: &[Option<Var<T>>], fn_vars: &mut [Option<Var<T>>],
-    call_stack: &Vec<String>) {
+    vars_after_if: &[Option<Var<T>>], fn_vars: &mut [Option<Var<T>>]) {
 
     for idx in 0..fn_vars.len() {
         fn_vars[idx] = match (&vars_after_if[idx], &fn_vars[idx]) {
-            (None, None) => None,
             (Some(if_v), Some(else_v)) => {
                 Some(tern_var(ctx.nodes, cond_node_idx, if_v, else_v))
             }
-            _ => panic!(
-                "variable #{} is set on only one side of a dynamic \
-                 (signal-dependent) if/else with no prior value to fall \
-                 back on for the other side: {}",
-                idx, call_stack.join(" -> ")),
+            _ => None,
         };
     }
 }
@@ -1892,8 +1895,7 @@ where
                         *fn_vars = vars_after_if;
                     } else {
                         merge_ternary_fn_vars(
-                            ctx, cond_node_idx, &vars_after_if, fn_vars,
-                            call_stack);
+                            ctx, cond_node_idx, &vars_after_if, fn_vars);
                     }
 
                     let ret_after_else =
