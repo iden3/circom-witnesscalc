@@ -20,7 +20,7 @@ use anyhow::anyhow;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use ruint::aliases::U256;
 use ruint::ParseError;
-use crate::graph::{evaluate, Nodes, NodesInterface, NodesStorage, VecNodes};
+use crate::graph::{evaluate_with_values, Nodes, NodesInterface, NodesStorage, VecNodes};
 use wtns_file::FieldElement;
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
@@ -290,7 +290,7 @@ fn calc_witness_typed<T: FieldOps + 'static, NS: NodesStorage + 'static>(
             &nodes.ff, &nodes.nodes, &flattened_inputs,
             &cache, signals, &nodes.constants)
     } else {
-        evaluate(
+        evaluate_with_values(
             &nodes.ff, &nodes.nodes, &flattened_inputs, signals,
             &nodes.constants)
     };

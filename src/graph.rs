@@ -975,8 +975,19 @@ pub fn optimize<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 
 pub fn evaluate<T: FieldOps, F: FieldOperations<Type = T>, NS: NodesStorage>(
     ff: F, nodes: &NS, inputs: &[T], outputs: &[usize],
+    constants: &[T]) -> Vec<T>
+where Vec<T>: FromIterator<<F as FieldOperations>::Type>
+{
+    evaluate_with_values(ff, nodes, inputs, outputs, constants).0
+}
+
+/// Same as [`evaluate`], but also returns the values of all graph nodes
+/// (the second element of the tuple).
+pub fn evaluate_with_values<T: FieldOps, F: FieldOperations<Type = T>, NS: NodesStorage>(
+    ff: F, nodes: &NS, inputs: &[T], outputs: &[usize],
     constants: &[T]) -> (Vec<T>, Vec<T>)
-where Vec<T>: FromIterator<<F as FieldOperations>::Type> {
+where Vec<T>: FromIterator<<F as FieldOperations>::Type>
+{
     // assert_valid(nodes);
 
     let start = Instant::now();
