@@ -173,9 +173,9 @@ pub enum OpCode {
     // Result pushed to stack_i64
     OpI64Mul             = 33,
     // Integer division (i64.div)
-    // stack_i64:0 contains right operand
-    // stack_i64:-1 contains left operand
-    // Result pushed to stack_i64
+    // stack_i64:0 contains left operand   (dividend)
+    // stack_i64:-1 contains right operand (divisor)
+    // Result (left / right) is pushed to stack_i64
     OpI64Div             = 74,
     // Bitwise AND (i64.and)
     // stack_i64:0  contains right operand
@@ -188,13 +188,13 @@ pub enum OpCode {
     // Result (left | right) is pushed to stack_i64
     OpI64Or             = 76,
     // Integer exponentiation (i64.pow)
-    // stack_i64:0  contains right operand (exponent)
-    // stack_i64:-1 contains left operand  (base)
+    // stack_i64:0  contains left operand  (base)
+    // stack_i64:-1 contains right operand (exponent)
     // Result (base ^ exponent) is pushed to stack_i64
     OpI64Pow             = 78,
     // Integer remainder (i64.rem)
-    // stack_i64:0  contains right operand  (divisor)
-    // stack_i64:-1 contains left operand   (numerator)
+    // stack_i64:0  contains left operand   (dividend)
+    // stack_i64:-1 contains right operand  (divisor)
     // Result (left % right) is pushed to stack_i64
     OpI64Rem             = 79,
     // Integer less-than-or-equal comparison (i64.le)
@@ -208,13 +208,13 @@ pub enum OpCode {
     // Result pushed to stack_i64 (1 if lhs < rhs, 0 otherwise)
     OpI64Lt = 70,
     // Left shift (i64.shl)
-    // stack_i64:0  contains right operand  (shift amount)
-    // stack_i64:-1 contains left operand   (value)
+    // stack_i64:0  contains left operand   (value)
+    // stack_i64:-1 contains right operand  (shift amount)
     // Result (value << shift) is pushed to stack_i64
     OpI64Shl             = 80,
     // Arithmetic right shift (i64.shr)
-    // stack_i64:0  contains right operand  (shift amount)
-    // stack_i64:-1 contains left operand   (value)
+    // stack_i64:0  contains left operand   (value)
+    // stack_i64:-1 contains right operand  (shift amount)
     // Result (value >> shift) is pushed to stack_i64
     OpI64Shr             = 81,
     // Bitwise NOT (i64.bnot)
@@ -2129,8 +2129,10 @@ where
                 vm.push_i64(lhs.div(rhs));
             }
             OpCode::OpI64Pow => {
-                let exp = vm.pop_i64()?;
+                // The compiler pushes the right operand first, so the left
+                // operand (the base) is on top of the stack.
                 let base = vm.pop_i64()?;
+                let exp = vm.pop_i64()?;
 
                 if exp < 0 {
                     return Err(Box::new(RuntimeError::I32ToUsizeConversion));
@@ -2139,14 +2141,14 @@ where
                 vm.push_i64(base.pow(exp as u32));
             }
             OpCode::OpI64Rem => {
-                let b = vm.pop_i64()?;
-                let a = vm.pop_i64()?;
+                let lhs = vm.pop_i64()?;
+                let rhs = vm.pop_i64()?;
 
-                if b == 0 {
+                if rhs == 0 {
                     return Err(Box::new(RuntimeError::AttemptDivideByZeroComponent));
                 }
 
-                vm.push_i64(a % b);
+                vm.push_i64(lhs % rhs);
             }
             OpCode::OpI64And => {
                 let lhs = vm.pop_i64()?;
@@ -2159,8 +2161,8 @@ where
                 vm.push_i64(lhs | rhs);
             }
             OpCode::OpI64Shl => {
-                let shift = vm.pop_i64()?;
                 let value = vm.pop_i64()?;
+                let shift = vm.pop_i64()?;
 
                 // Rust masks shift by & 63 automatically, but we ensure u32
                 // Ref: https://doc.rust-lang.org/std/primitive.i64.html
@@ -2170,8 +2172,8 @@ where
                 vm.push_i64(result);
             }
             OpCode::OpI64Shr => {
-                let shift = vm.pop_i64()?;
                 let value = vm.pop_i64()?;
+                let shift = vm.pop_i64()?;
 
                 // Rust masks shift by & 63 automatically, but we ensure u32
                 // Ref: https://doc.rust-lang.org/std/primitive.i64.html

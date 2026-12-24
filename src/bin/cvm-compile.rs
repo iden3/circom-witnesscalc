@@ -1955,4 +1955,66 @@ x_11 = get_signal i64.16
         let program = cvm_program("", "x_0 = i64.7\nff.extend_i64 x_0\n");
         assert!(parse(&program).is_err());
     }
+
+    #[test]
+    fn test_i64_div() {
+        assert_eq!(i64_binop("i64.div", 7, 2), Ok(3));
+        assert_eq!(i64_binop("i64.div", 2, 7), Ok(0));
+        // Truncated towards zero
+        assert_eq!(i64_binop("i64.div", -7, 2), Ok(-3));
+        assert_eq!(i64_binop("i64.div", 7, -2), Ok(-3));
+        assert_eq!(i64_binop("i64.div", -7, -2), Ok(3));
+    }
+
+    #[test]
+    fn test_i64_rem() {
+        assert_eq!(i64_binop("i64.rem", 7, 2), Ok(1));
+        assert_eq!(i64_binop("i64.rem", 2, 7), Ok(2));
+        // The result has the sign of the dividend
+        assert_eq!(i64_binop("i64.rem", -7, 2), Ok(-1));
+        assert_eq!(i64_binop("i64.rem", 7, -2), Ok(1));
+        assert_eq!(i64_binop("i64.rem", -7, -2), Ok(-1));
+    }
+
+    #[test]
+    fn test_i64_pow() {
+        assert_eq!(i64_binop("i64.pow", 7, 2), Ok(49));
+        assert_eq!(i64_binop("i64.pow", 2, 7), Ok(128));
+        assert_eq!(i64_binop("i64.pow", -2, 3), Ok(-8));
+        assert_eq!(i64_binop("i64.pow", -2, 2), Ok(4));
+        assert_eq!(i64_binop("i64.pow", 7, 0), Ok(1));
+        assert_eq!(i64_binop("i64.pow", 0, 0), Ok(1));
+        assert_eq!(i64_binop("i64.pow", 2, 62), Ok(1 << 62));
+    }
+
+    #[test]
+    fn test_i64_shl() {
+        assert_eq!(i64_binop("i64.shl", 7, 2), Ok(28));
+        assert_eq!(i64_binop("i64.shl", 2, 7), Ok(256));
+        assert_eq!(i64_binop("i64.shl", -7, 2), Ok(-28));
+        assert_eq!(i64_binop("i64.shl", 7, 0), Ok(7));
+        assert_eq!(i64_binop("i64.shl", 1, 63), Ok(i64::MIN));
+    }
+
+    #[test]
+    fn test_i64_shr() {
+        assert_eq!(i64_binop("i64.shr", 7, 2), Ok(1));
+        assert_eq!(i64_binop("i64.shr", 2, 7), Ok(0));
+        assert_eq!(i64_binop("i64.shr", 256, 7), Ok(2));
+        // The shift is arithmetic: the sign bit is preserved
+        assert_eq!(i64_binop("i64.shr", -8, 1), Ok(-4));
+        assert_eq!(i64_binop("i64.shr", -1, 63), Ok(-1));
+        assert_eq!(i64_binop("i64.shr", 7, 0), Ok(7));
+    }
+
+    #[test]
+    fn test_i64_nested_operands() {
+        // Operands may be expressions; they keep their left-to-right roles.
+        assert_eq!(
+            run_i64("", "x_r = i64.div i64.add i64.5 i64.2 i64.sub i64.5 i64.3\n"),
+            Ok(3));
+        assert_eq!(
+            run_i64("", "x_r = i64.shl i64.add i64.5 i64.2 i64.sub i64.5 i64.3\n"),
+            Ok(28));
+    }
 }
