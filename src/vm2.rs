@@ -2501,7 +2501,7 @@ where
 
                 #[cfg(feature = "debug_vm2")]
                 {
-                    println!("FfExtendI64: {} -> {}", value, fe);
+                    println!("FfExtendI64: {} -> {}", value, ff_value);
                 }
             }
             OpCode::FfStore => {
