@@ -60,6 +60,12 @@ to build it over another one, with the same names as the `--prime` option of
 | `goldilocks` | Goldilocks, 2<sup>64</sup> − 2<sup>32</sup> + 1 |
 | `grumpkin`   | Grumpkin scalar field                   |
 
+For every prime the witness is tested to be the one of Circom's WASM generator
+(see [Testing with another prime](#testing-with-another-prime)). `bn128` and
+`bls12381` witnesses are also checked with snarkjs against the R1CS and used
+for a groth16 proof. snarkjs has no curve for `goldilocks` and `grumpkin`, so
+for them the comparison with Circom is the only check.
+
 ```shell
 ./build-circuit <path_to_circuit.circom> <path_to_circuit_graph.bin> -p bls12381
 ```
