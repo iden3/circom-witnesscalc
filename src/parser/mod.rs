@@ -817,6 +817,16 @@ fn parse_statement(input: &mut &str) -> ModalResult<Statement> {
                 |(dst, src, addr, size)| Statement::FfMStoreFromCmpSignal { dst, src, addr, size }),
         "ff.return" => preceded(space1, parse_ff_expression)
             .map(|value| Statement::FfReturn { value }),
+        "i64.store" => (preceded(space1, parse_i64_operand), preceded(space1, parse_i64_operand))
+            .map(|(op1, op2)| Statement::I64Store{ idx: op1, value: op2 }),
+        "i64.mreturn" => (
+            preceded(space1, parse_i64_operand),
+            preceded(space1, parse_i64_operand),
+            preceded(space1, parse_i64_operand))
+            .map(
+                |(op1, op2, op3)| Statement::I64MReturn{ dst: op1, src: op2, size: op3 }),
+        "i64.return" => preceded(space1, parse_i64_expression)
+            .map(|value| Statement::I64Return { value }),
         "ff.mcall" => {
             |i: &mut &str| {
                 // Parse the function name prefixed with $
@@ -839,7 +849,7 @@ fn parse_statement(input: &mut &str) -> ModalResult<Statement> {
 
     // For set_signal, ff.store, set_cmp_input_run, error, ff.mreturn, and ff.mcall, we need to parse the line end
     match &s {
-        Statement::SetSignal { .. } | Statement::FfStore { .. } | Statement::SetCmpSignalRun { .. } | Statement::SetCmpInputCnt { .. } | Statement::SetCmpInputCntCheck { .. } | Statement::CopyCmpInputsFromSelf { .. } | Statement::CopyCmpInputFromCmp { .. } | Statement::CopySignal { .. } | Statement::CopySignalFromCmp { .. } | Statement::CopySignalFromMemory { .. } | Statement::Error { .. } | Statement::FfMReturn { .. } | Statement::FfMStore { .. } | Statement::FfReturn { .. } | Statement::FfMCall { .. } => {
+        Statement::SetSignal { .. } | Statement::FfStore { .. } | Statement::SetCmpSignalRun { .. } | Statement::SetCmpInputCnt { .. } | Statement::SetCmpInputCntCheck { .. } | Statement::CopyCmpInputsFromSelf { .. } | Statement::CopyCmpInputFromCmp { .. } | Statement::CopySignal { .. } | Statement::CopySignalFromCmp { .. } | Statement::CopySignalFromMemory { .. } | Statement::Error { .. } | Statement::FfMReturn { .. } | Statement::FfMStore { .. } | Statement::FfReturn { .. } | Statement::FfMCall { .. } | Statement::I64Store { .. } | Statement::I64MReturn { .. } | Statement::I64Return { .. } => {
             (space0, opt(parse_eol_comment), parse_line_end).parse_next(input)?;
         }
         _ => {}
@@ -949,8 +959,6 @@ fn parse_i64_expression(input: &mut &str) -> ModalResult<I64Expr> {
                 .map(|(op1, op2)| I64Expr::Lte(Box::new(op1), Box::new(op2))),
             "i64.load" => preceded(space1, parse_i64_operand)
                 .map(I64Expr::Load),
-            "i64.store" => (preceded(space1, parse_i64_expression), preceded(space1, parse_i64_expression))
-                .map(|(op1, op2)| I64Expr::Store(Box::new(op1), Box::new(op2))),
             "i64.eq" => (preceded(space1, parse_i64_operand), preceded(space1, parse_i64_operand))
                 .map(|(op1, op2)| I64Expr::Eq(op1, op2)),
             "i64.neq" => (preceded(space1, parse_i64_operand), preceded(space1, parse_i64_operand))
@@ -977,13 +985,6 @@ fn parse_i64_expression(input: &mut &str) -> ModalResult<I64Expr> {
                 .map(|(op1, op2)| I64Expr::BAnd(Box::new(op1), Box::new(op2))),
             "i64.wrap_ff" => preceded(space1, parse_ff_expr)
                 .map(|expr| I64Expr::Wrap(Box::new(expr))),
-            "i64.return" => preceded(space1, parse_i64_operand)
-                .map(I64Expr::Return),
-            "i64.mreturn" => (
-                preceded(space1, parse_i64_operand),
-                preceded(space1, parse_i64_operand),
-                preceded(space1, parse_i64_operand))
-                .map(|(op1, op2, op3)| I64Expr::MReturn{ dst: op1, src: op2, size: op3 }),
             "get_template_id" => preceded(space1, parse_i64_operand)
                 .map(I64Expr::GetTemplateId),
             "get_template_signal_type" => (

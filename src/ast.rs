@@ -348,6 +348,9 @@ pub enum Statement {
     Continue,
     FfMReturn { dst: I64Operand, src: I64Operand, size: I64Operand },
     FfReturn { value: FfExpr },
+    I64Store { idx: I64Operand, value: I64Operand },
+    I64MReturn { dst: I64Operand, src: I64Operand, size: I64Operand },
+    I64Return { value: I64Expr },
     FfMCall {
         name: String,
         args: Vec<CallArgument>,
@@ -455,9 +458,6 @@ pub enum I64Expr {
     BOr(Box<I64Expr>, Box<I64Expr>),
     BAnd(Box<I64Expr>, Box<I64Expr>),
     Load(I64Operand),
-    Return(I64Operand),
-    MReturn { dst: I64Operand, src: I64Operand, size: I64Operand },
-    Store(Box<I64Expr>, Box<I64Expr>),
     Wrap(Box<FfExpr>),
     GetTemplateId(I64Operand),
     GetTemplateSignalPosition(I64Operand, I64Operand), // template_id, signal_id

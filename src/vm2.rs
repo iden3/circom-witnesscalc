@@ -152,8 +152,9 @@ pub enum OpCode {
     // Restores caller's execution context and pushes value to caller's stack_i64
     I64Return              = 88,
     // Store i64 value (i64.store)
-    // stack_i64:0  contains right operand  (address)
-    // stack_i64:-1 contains left operand   (value)
+    // Syntax: i64.store <address> <value>
+    // stack_i64:0  contains the memory address
+    // stack_i64:-1 contains the value
     // Effect: memory_i64[address] = value
     // No value is pushed to stack_i64
     I64Store              = 86,
@@ -2209,19 +2210,37 @@ where
                 let call_frame = vm.call_stack.pop()
                     .ok_or(RuntimeError::CallStackUnderflow)?;
 
+                // The same as FfMReturn, but for the i64 memory.
+                let src_start = src_addr.checked_add(vm.memory_base_pointer_i64)
+                    .ok_or(RuntimeError::MemoryAddressOutOfBounds)?;
+                let dst_start = dst_addr
+                    .checked_add(call_frame.return_memory_base_pointer_i64)
+                    .ok_or(RuntimeError::MemoryAddressOutOfBounds)?;
+                let src_end = src_start.checked_add(size)
+                    .ok_or(RuntimeError::MemoryAddressOutOfBounds)?;
+                let dst_end = dst_start.checked_add(size)
+                    .ok_or(RuntimeError::MemoryAddressOutOfBounds)?;
+                if src_end > vm.memory_i64.len() {
+                    return Err(Box::new(RuntimeError::MemoryAddressOutOfBounds));
+                }
+
+                // Copy memory from the function's space to the caller's space
                 for i in 0..size {
-                    let src_idx = src_addr + i + vm.memory_base_pointer_i64;
-                    let dst_idx = dst_addr + i + call_frame.return_memory_base_pointer_i64;
+                    let src_idx = src_start + i;
+                    let dst_idx = dst_start + i;
 
-                    if src_idx < vm.memory_i64.len() {
-                        if dst_idx >= vm.memory_i64.len() {
-                            vm.memory_i64.resize(dst_idx + 1, None);
-                        }
-
+                    if dst_idx >= vm.memory_i64.len() {
+                        vm.memory_i64.resize(dst_idx + 1, None);
+                    }
+                    if src_idx != dst_idx {
                         vm.memory_i64[dst_idx] = vm.memory_i64[src_idx];
-                        vm.memory_i64[src_idx] = None;
                     }
                 }
+
+                // Shrink memory to remove the function's garbage while
+                // preserving the caller's space.
+                let memory_i64_size = vm.memory_base_pointer_i64.max(dst_end);
+                vm.memory_i64.resize(memory_i64_size, None);
 
                 ip = call_frame.return_ip;
                 vm.current_execution_context = call_frame.return_context;
@@ -2583,7 +2602,7 @@ where
                 let addr = addr.checked_add(vm.memory_base_pointer_i64)
                     .ok_or(Box::new(RuntimeError::MemoryAddressOutOfBounds))?;
 
-                    if addr >= vm.memory_i64.len() {
+                if addr >= vm.memory_i64.len() {
                     vm.memory_i64.resize(addr + 1, None);
                 }
 

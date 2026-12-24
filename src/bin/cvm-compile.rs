@@ -571,23 +571,6 @@ where
             operand_i64(ctx, addr);
             ctx.code.push(OpCode::I64Load as u8);
         }
-        I64Expr::Return(addr) => {
-            operand_i64(ctx, addr);
-            ctx.code.push(OpCode::I64Return as u8);
-        }
-        I64Expr::MReturn { dst, src, size } => {
-            // Push operands in reverse order so they are popped in correct order
-            // The VM expects: stack[-2]=dst, stack[-1]=src, stack[0]=size
-            operand_i64(ctx, dst);
-            operand_i64(ctx, src);
-            operand_i64(ctx, size);
-            ctx.code.push(OpCode::I64MReturn as u8);
-        },
-        I64Expr::Store(index, value) => {
-            i64_expression(ctx, ff, index)?;
-            i64_expression(ctx, ff, value)?;
-            ctx.code.push(OpCode::I64Store as u8);
-        }
         I64Expr::Wrap(ff_expr) => {
             ff_expression(ctx, ff, ff_expr)?;
             ctx.code.push(OpCode::I64WrapFf as u8);
@@ -1134,6 +1117,24 @@ where
         Statement::FfReturn { value } => {
             ff_expression(ctx, ff, value)?;
             ctx.code.push(OpCode::FfReturn as u8);
+        },
+        Statement::I64Store { idx, value } => {
+            // The same order as for ff.store: the value first, the address
+            // on top of the stack.
+            operand_i64(ctx, value);
+            operand_i64(ctx, idx);
+            ctx.code.push(OpCode::I64Store as u8);
+        },
+        Statement::I64MReturn { dst, src, size } => {
+            // The VM expects: stack[-2]=dst, stack[-1]=src, stack[0]=size
+            operand_i64(ctx, dst);
+            operand_i64(ctx, src);
+            operand_i64(ctx, size);
+            ctx.code.push(OpCode::I64MReturn as u8);
+        },
+        Statement::I64Return { value } => {
+            i64_expression(ctx, ff, value)?;
+            ctx.code.push(OpCode::I64Return as u8);
         },
         Statement::FfMCall { name: function_name, args } => {
             // Emit the FfMCall opcode
@@ -2016,5 +2017,130 @@ x_11 = get_signal i64.16
         assert_eq!(
             run_i64("", "x_r = i64.shl i64.add i64.5 i64.2 i64.sub i64.5 i64.3\n"),
             Ok(28));
+    }
+
+    #[test]
+    fn test_i64_store() {
+        // i64.store <address> <value>
+        assert_eq!(
+            run_i64("", "i64.store i64.3 i64.9\nx_r = i64.load i64.3\n"),
+            Ok(9));
+        // Variable operands; another cell is not affected.
+        let body = "x_0 = i64.3
+x_1 = i64.sub i64.0 i64.9
+i64.store i64.2 i64.5
+i64.store x_0 x_1 ;; comment
+x_2 = i64.load i64.2
+x_3 = i64.load x_0
+x_r = i64.add x_2 x_3
+";
+        assert_eq!(run_i64("", body), Ok(-4));
+        // The value is not an address: nothing is stored at [9]
+        assert_eq!(
+            run_i64("", "i64.store i64.3 i64.9\nx_r = i64.load i64.9\n"),
+            Err("Memory address is out of bounds".to_string()));
+        assert_eq!(
+            run_i64("", "x_0 = i64.sub i64.0 i64.1\ni64.store x_0 i64.9\nx_r = i64.0\n"),
+            Err("Memory address is out of bounds".to_string()));
+    }
+
+    #[test]
+    fn test_i64_store_return_mreturn_are_not_expressions() {
+        for body in [
+            "x_0 = i64.store i64.3 i64.9\n",
+            "x_0 = i64.return i64.3\n",
+            "x_0 = i64.mreturn i64.0 i64.0 i64.1\n",
+        ] {
+            assert!(parse(&cvm_program("", body)).is_err(), "{}", body);
+        }
+    }
+
+    // A function that returns the difference of its two i64 arguments.
+    const FN_I64_SUB: &str = "%%function f_0 [i64] [ i64 0 i64 0]
+x_0 = i64.load i64.0
+x_1 = i64.load i64.1
+i64.return i64.sub x_0 x_1
+
+";
+
+    #[test]
+    fn test_i64_return() {
+        // There is no i64.call in the parser yet, so the function is called
+        // with ff.mcall (the call opcode does not depend on the type of the
+        // result) and the code that consumes the returned value is appended
+        // to the compiled template by hand:
+        //     x_r = <returned value>
+        //     x_out = ff.extend_i64 x_r
+        //     set_signal i64.0 x_out
+        let mut circuit = compile_cvm(
+            &cvm_program(FN_I64_SUB, "ff.mcall $f_0 i64.7 i64.2\n"));
+        let tmpl = &mut circuit.templates[0];
+        assert!(tmpl.i64_variable_names.is_empty());
+        tmpl.i64_variable_names.push("x_r".to_string());
+        tmpl.code.push(OpCode::StoreVariableI64 as u8);
+        tmpl.code.extend_from_slice(&0i64.to_le_bytes());
+        tmpl.code.push(OpCode::LoadVariableI64 as u8);
+        tmpl.code.extend_from_slice(&0i64.to_le_bytes());
+        tmpl.code.push(OpCode::FfExtendI64 as u8);
+        tmpl.code.push(OpCode::PushI64 as u8);
+        tmpl.code.extend_from_slice(&0i64.to_le_bytes());
+        tmpl.code.push(OpCode::StoreSignal as u8);
+
+        assert_eq!(run_circuit(&circuit), Ok(U254::from(5u64)));
+    }
+
+    #[test]
+    fn test_i64_return_outside_of_function() {
+        assert_eq!(
+            run_i64("", "x_r = i64.0\ni64.return x_r\n"),
+            Err("Call stack underflow".to_string()));
+    }
+
+    // A function that copies its two i64 arguments to the caller's memory
+    // at the address 3.
+    const FN_I64_MRETURN: &str = "%%function g_0 [] [ i64 0 i64 0]
+x_0 = i64.3
+i64.mreturn x_0 i64.0 i64.2
+
+";
+
+    #[test]
+    fn test_i64_mreturn() {
+        let body = "i64.store i64.0 i64.1
+ff.mcall $g_0 i64.5 i64.9
+x_a = i64.load i64.3
+x_b = i64.load i64.4
+x_c = i64.load i64.0
+x_r = i64.add i64.mul x_a i64.100 i64.add i64.mul x_b i64.10 x_c
+";
+        assert_eq!(run_i64(FN_I64_MRETURN, body), Ok(591));
+    }
+
+    #[test]
+    fn test_i64_mreturn_in_place() {
+        // The caller has no i64 memory of its own, so the memory of the
+        // function starts at the same address and the returned values are
+        // already at their destination.
+        let functions = "%%function g_0 [] [ i64 0 i64 0]
+i64.mreturn i64.0 i64.0 i64.2
+
+";
+        let body = "ff.mcall $g_0 i64.5 i64.9
+x_a = i64.load i64.0
+x_b = i64.load i64.1
+x_r = i64.sub x_a x_b
+";
+        assert_eq!(run_i64(functions, body), Ok(-4));
+    }
+
+    #[test]
+    fn test_i64_mreturn_source_out_of_bounds() {
+        let functions = "%%function g_0 [] [ i64 0 i64 0]
+i64.mreturn i64.3 i64.0 i64.3
+
+";
+        assert_eq!(
+            run_i64(functions, "ff.mcall $g_0 i64.5 i64.9\nx_r = i64.0\n"),
+            Err("Memory address is out of bounds".to_string()));
     }
 }
