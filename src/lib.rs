@@ -17,6 +17,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::io::{Cursor, Read};
 use std::slice::from_raw_parts;
 use anyhow::anyhow;
+use sha2::{Digest, Sha256};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use ruint::aliases::U256;
 use ruint::ParseError;
@@ -34,7 +35,15 @@ use crate::vm2_setup::{build_component_tree, init_signals};
 
 pub type InputSignalsInfo = HashMap<String, (usize, usize)>;
 
-const WITNESS_CACHE_MAGIC: &[u8] = b"wtns.cache.001";
+// Witness cache file layout (all integers are little-endian):
+//   magic prefix | 3 ASCII digits of format version
+//   u32 field element size in bytes | u32 prime size in bytes
+//   u32 number of graph nodes | u32 number of flattened inputs
+//   32 bytes SHA-256 of the .wcd file the cache was produced from
+//   prime | node values | flattened input values
+const WITNESS_CACHE_MAGIC_PREFIX: &[u8] = b"wtns.cache.";
+const WITNESS_CACHE_VERSION: &[u8; 3] = b"002";
+const GRAPH_HASH_LEN: usize = 32;
 
 pub struct CalcWitnessOptions<'a> {
     pub reuse_cache: Option<&'a [u8]>,
@@ -233,6 +242,13 @@ fn calc_witness_graph(
 
     let reuse_cache = options.reuse_cache;
     let generate_cache = options.generate_cache;
+    // The cached node values are only valid for the exact graph they were
+    // computed with, so the cache is bound to the hash of the .wcd file.
+    let graph_hash: [u8; GRAPH_HASH_LEN] = if reuse_cache.is_some() || generate_cache {
+        Sha256::digest(graph_data).into()
+    } else {
+        [0u8; GRAPH_HASH_LEN]
+    };
 
     // The field type was chosen by the deserializer from the prime's bit
     // length: U254 for bn128 and grumpkin, U255 for bls12381, U64 for
@@ -240,21 +256,24 @@ fn calc_witness_graph(
     let nodes = nodes.as_any();
     if let Some(nodes) = nodes.downcast_ref::<Nodes<U254, VecNodes>>() {
         let result = calc_witness_typed(
-            nodes, inputs, &signals, &input_info, reuse_cache, generate_cache)?;
+            nodes, inputs, &signals, &input_info, &graph_hash,
+            reuse_cache, generate_cache)?;
         Ok(CalcWitnessResult {
             witness: witness(result.witness_values, nodes.prime())?,
             cache: result.cache_bytes,
         })
     } else if let Some(nodes) = nodes.downcast_ref::<Nodes<U255, VecNodes>>() {
         let result = calc_witness_typed(
-            nodes, inputs, &signals, &input_info, reuse_cache, generate_cache)?;
+            nodes, inputs, &signals, &input_info, &graph_hash,
+            reuse_cache, generate_cache)?;
         Ok(CalcWitnessResult {
             witness: witness(result.witness_values, nodes.prime())?,
             cache: result.cache_bytes,
         })
     } else if let Some(nodes) = nodes.downcast_ref::<Nodes<U64, VecNodes>>() {
         let result = calc_witness_typed(
-            nodes, inputs, &signals, &input_info, reuse_cache, generate_cache)?;
+            nodes, inputs, &signals, &input_info, &graph_hash,
+            reuse_cache, generate_cache)?;
         Ok(CalcWitnessResult {
             witness: witness(result.witness_values, nodes.prime())?,
             cache: result.cache_bytes,
@@ -266,7 +285,8 @@ fn calc_witness_graph(
 
 fn calc_witness_typed<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     nodes: &Nodes<T, NS>, inputs: &str, signals: &[usize],
-    inputs_info: &InputInfo, reuse_cache: Option<&[u8]>,
+    inputs_info: &InputInfo, graph_hash: &[u8; GRAPH_HASH_LEN],
+    reuse_cache: Option<&[u8]>,
     generate_cache: bool) -> Result<TypedWitnessResult<T>, Box<dyn std::error::Error>> {
 
     let flattened_inputs = match inputs_info {
@@ -284,7 +304,7 @@ fn calc_witness_typed<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 
     let (witness_values, node_values) = if let Some(cache_bytes) = reuse_cache {
         let cache = GraphCacheValues::deserialize(
-            cache_bytes, &prime_bytes, nodes.len(),
+            cache_bytes, &prime_bytes, graph_hash, nodes.len(),
             flattened_inputs.len())?;
         evaluate_with_cache(
             &nodes.ff, &nodes.nodes, &flattened_inputs,
@@ -297,7 +317,7 @@ fn calc_witness_typed<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 
     let cache_bytes = if generate_cache {
         Some(GraphCacheValues::serialize(
-            &flattened_inputs, &node_values, &prime_bytes)?)
+            &flattened_inputs, &node_values, &prime_bytes, graph_hash)?)
     } else {
         None
     };
@@ -320,13 +340,16 @@ struct GraphCacheValues<T: FieldOps> {
 
 impl<T: FieldOps> GraphCacheValues<T> {
     fn serialize(
-        inputs: &[T], node_values: &[T], prime_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        inputs: &[T], node_values: &[T], prime_bytes: &[u8],
+        graph_hash: &[u8; GRAPH_HASH_LEN]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let mut buf = Vec::new();
-        buf.extend_from_slice(WITNESS_CACHE_MAGIC);
+        buf.extend_from_slice(WITNESS_CACHE_MAGIC_PREFIX);
+        buf.extend_from_slice(WITNESS_CACHE_VERSION);
         buf.write_u32::<LittleEndian>(T::BYTES as u32)?;
         buf.write_u32::<LittleEndian>(prime_bytes.len() as u32)?;
         buf.write_u32::<LittleEndian>(node_values.len() as u32)?;
         buf.write_u32::<LittleEndian>(inputs.len() as u32)?;
+        buf.extend_from_slice(graph_hash);
         buf.extend_from_slice(prime_bytes);
         for value in node_values {
             let mut bytes = value.to_le_bytes();
@@ -346,16 +369,25 @@ impl<T: FieldOps> GraphCacheValues<T> {
     }
 
     fn deserialize(
-        data: &[u8], expected_prime: &[u8], node_len: usize,
+        data: &[u8], expected_prime: &[u8],
+        expected_graph_hash: &[u8; GRAPH_HASH_LEN], node_len: usize,
         input_len: usize) -> Result<Self, Box<dyn std::error::Error>> {
-        if data.len() < WITNESS_CACHE_MAGIC.len() {
+        let magic_len = WITNESS_CACHE_MAGIC_PREFIX.len() + WITNESS_CACHE_VERSION.len();
+        if data.len() < magic_len {
             return Err(anyhow!("Witness cache file is too short").into());
         }
         let mut cursor = Cursor::new(data);
-        let mut magic = vec![0u8; WITNESS_CACHE_MAGIC.len()];
+        let mut magic = vec![0u8; magic_len];
         cursor.read_exact(&mut magic)?;
-        if magic != WITNESS_CACHE_MAGIC {
+        if !magic.starts_with(WITNESS_CACHE_MAGIC_PREFIX) {
             return Err(anyhow!("Invalid witness cache file").into());
+        }
+        let version = &magic[WITNESS_CACHE_MAGIC_PREFIX.len()..];
+        if version != WITNESS_CACHE_VERSION {
+            return Err(anyhow!(
+                "Unsupported witness cache version {} (expected {}), regenerate the cache",
+                String::from_utf8_lossy(version),
+                String::from_utf8_lossy(WITNESS_CACHE_VERSION)).into());
         }
         let field_bytes = cursor.read_u32::<LittleEndian>()? as usize;
         if field_bytes != T::BYTES {
@@ -373,6 +405,12 @@ impl<T: FieldOps> GraphCacheValues<T> {
             return Err(anyhow!(
                 "Witness cache input count mismatch (expected {}, got {})",
                 input_len, stored_inputs).into());
+        }
+        let mut graph_hash = [0u8; GRAPH_HASH_LEN];
+        cursor.read_exact(&mut graph_hash)?;
+        if &graph_hash != expected_graph_hash {
+            return Err(anyhow!(
+                "Witness cache was generated for a different circuit graph (.wcd hash mismatch)").into());
         }
         let mut prime_bytes = vec![0u8; prime_len];
         cursor.read_exact(&mut prime_bytes)?;
