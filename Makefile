@@ -95,3 +95,8 @@ copy-libs:
 
 zip-libs:
 	tar -zcf circom-witnesscalc.tgz circom-witnesscalc
+
+# Regenerate the committed protobuf modules (src/proto/*.rs) from protos/*.proto.
+# Requires protoc and rustfmt; not needed for normal builds.
+regenerate-proto:
+	cargo build --features regenerate-proto

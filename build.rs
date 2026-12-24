@@ -1,9 +1,40 @@
 fn main() {
+    #[cfg(feature = "regenerate-proto")]
+    regenerate_proto();
+
     if let Ok(target_os) = std::env::var("CARGO_CFG_TARGET_OS") {
         if target_os == "android" {
             setup_android_environment()
         }
     }
+}
+
+// Regenerates the committed protobuf modules in src/proto/ from protos/*.proto.
+// Opt-in (requires protoc); normal builds use the committed files as is.
+#[cfg(feature = "regenerate-proto")]
+fn regenerate_proto() {
+    let empty_array: &[&std::path::Path] = &[];
+    let mut config = prost_build::Config::new();
+    config.out_dir("src/proto");
+    println!("cargo:rerun-if-changed=protos/messages.proto");
+    config
+        .compile_protos(&["protos/messages.proto"], empty_array)
+        .expect("Unable to generate protobuf code for protos/messages.proto");
+    println!("cargo:rerun-if-changed=protos/vm.proto");
+    config
+        .compile_protos(&["protos/vm.proto"], empty_array)
+        .expect("Unable to generate protobuf code for protos/vm.proto");
+
+    // Keep the committed files in rustfmt style, so that regenerating from
+    // unchanged .proto files produces no diff.
+    println!("cargo:rerun-if-changed=src/proto");
+    let status = std::process::Command::new("rustfmt")
+        .args(["--edition", "2021"])
+        .arg("src/proto/circom_witnesscalc.proto.rs")
+        .arg("src/proto/circom_witnesscalc.proto.vm.rs")
+        .status()
+        .expect("Unable to run rustfmt on the generated protobuf code");
+    assert!(status.success(), "rustfmt failed on the generated protobuf code");
 }
 
 fn setup_android_environment() {

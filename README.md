@@ -51,6 +51,14 @@ The crate builds on a stock Rust toolchain with no extra system packages for
 protobuf or C binding generation. The protobuf Rust types and C FFI bindings
 (`src/proto/` and `src/bindings.rs`) are committed.
 
+The files in `src/proto/` are generated from `protos/*.proto`; do not edit them
+by hand. After changing a `.proto` file, regenerate them (this needs `protoc`
+and `rustfmt`) and commit the result:
+
+```shell
+make regenerate-proto
+```
+
 ## Calculate witness from circuit graph created on previous step
 
 To generate a witness file from a circuit graph and inputs, run the following command.

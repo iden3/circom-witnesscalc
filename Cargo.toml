@@ -12,6 +12,9 @@ default = []
 print_opcode = []
 debug_vm2 = []
 parallel_components = []
+# Maintainer-only: regenerate the committed src/proto/*.rs from protos/*.proto.
+# Requires protoc. See `make regenerate-proto`.
+regenerate-proto = ["dep:prost-build"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -52,6 +55,9 @@ codegen-units = 1
 
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
+
+[build-dependencies]
+prost-build = { version = "0.13.3", optional = true }
 
 [workspace]
 members = ["extensions/build-circuit", "extensions/compiler"]
