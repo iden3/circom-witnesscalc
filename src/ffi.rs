@@ -44,11 +44,28 @@ pub unsafe extern "C" fn gw_calc_witness(
     wtns_data: *mut *mut c_void, wtns_len: *mut usize,
     status: *mut gw_status_t) -> c_int {
 
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    catch_panic_as_error(wtns_data, wtns_len, status, || {
         gw_calc_witness_inner(inputs, graph_data, graph_data_len, wtns_data, wtns_len, status)
-    })) {
+    })
+}
+
+// Runs `f` and keeps a panic from unwinding across the C boundary: a panic is
+// reported as an error status and the witness outputs are left empty.
+unsafe fn catch_panic_as_error<F: FnOnce() -> c_int>(
+    wtns_data: *mut *mut c_void, wtns_len: *mut usize,
+    status: *mut gw_status_t, f: F) -> c_int {
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(result) => result,
         Err(_) => {
+            unsafe {
+                if !wtns_data.is_null() {
+                    *wtns_data = std::ptr::null_mut();
+                }
+                if !wtns_len.is_null() {
+                    *wtns_len = 0;
+                }
+            }
             prepare_status(status, GW_ERROR_CODE_ERROR, "panic while calculating witness");
             1
         }
@@ -431,20 +448,18 @@ mod tests {
 
     #[test]
     fn ffi_converts_internal_panic_to_error_status() {
-        let inputs = CString::new("{}").unwrap();
-        let graph_data = b"wtns.graph.002";
         let mut wtns_data = stale_witness_data();
         let mut wtns_len = usize::MAX;
         let mut status = empty_status(super::GW_ERROR_CODE_OK);
 
+        // A deliberate panic keeps this test independent of any particular
+        // panicking code path inside the witness calculation.
         let result = unsafe {
-            super::gw_calc_witness(
-                inputs.as_ptr(),
-                graph_data.as_ptr() as *const c_void,
-                graph_data.len(),
+            super::catch_panic_as_error(
                 &mut wtns_data,
                 &mut wtns_len,
                 &mut status,
+                || panic!("deliberate panic to test the FFI boundary"),
             )
         };
 
@@ -453,5 +468,36 @@ mod tests {
         let message = take_status_message(&mut status);
         assert_eq!(message, "panic while calculating witness");
         assert_witness_outputs_empty(wtns_data, wtns_len);
+    }
+
+    #[test]
+    fn ffi_panic_guard_passes_through_result_without_panic() {
+        let mut wtns_data = stale_witness_data();
+        let mut wtns_len = usize::MAX;
+        let mut status = empty_status(super::GW_ERROR_CODE_OK);
+
+        let result = unsafe {
+            super::catch_panic_as_error(&mut wtns_data, &mut wtns_len, &mut status, || 7)
+        };
+
+        assert_eq!(result, 7);
+        assert_eq!(status.code, super::GW_ERROR_CODE_OK);
+        assert!(status.error_msg.is_null());
+        assert_eq!(wtns_data, stale_witness_data());
+        assert_eq!(wtns_len, usize::MAX);
+    }
+
+    #[test]
+    fn ffi_panic_guard_accepts_null_outputs_and_status() {
+        let result = unsafe {
+            super::catch_panic_as_error(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                || panic!("deliberate panic to test the FFI boundary"),
+            )
+        };
+
+        assert_eq!(result, 1);
     }
 }
