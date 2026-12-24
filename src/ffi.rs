@@ -349,20 +349,68 @@ mod tests {
         }
     }
 
+    // Splits a CC value into the compiler and its leading arguments. A value
+    // that names an existing file is taken whole, so a compiler path with
+    // spaces works; otherwise it is split on whitespace (`CC="ccache gcc"`).
+    fn split_cc(cc: &str) -> (String, Vec<String>) {
+        if std::path::Path::new(cc).is_file() {
+            return (cc.to_string(), Vec::new());
+        }
+        let mut parts = cc.split_whitespace().map(str::to_string);
+        let compiler = parts.next().unwrap_or_else(|| "cc".to_string());
+        (compiler, parts.collect())
+    }
+
+    #[test]
+    fn split_cc_handles_wrappers_and_paths_with_spaces() {
+        assert_eq!(split_cc("cc"), ("cc".to_string(), vec![]));
+        assert_eq!(
+            split_cc("ccache gcc -m64"),
+            ("ccache".to_string(), vec!["gcc".to_string(), "-m64".to_string()]),
+        );
+
+        let dir = tempfile::Builder::new().prefix("cc dir ").tempdir().unwrap();
+        let path = dir.path().join("my cc");
+        std::fs::write(&path, b"").unwrap();
+        let path = path.to_str().unwrap();
+        assert_eq!(split_cc(path), (path.to_string(), vec![]));
+    }
+
     #[test]
     fn c_example_compiles_against_public_header() {
-        let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
-        let mut cc_parts = cc.split_whitespace();
-        let compiler = cc_parts.next().unwrap_or("cc");
-        let compiler_args: Vec<&str> = cc_parts.collect();
 
-        match Command::new(compiler).args(&compiler_args).arg("--version").output() {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                println!("skipping C example compile smoke test: `{}` not found", cc);
+        let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        let (compiler, compiler_args) = split_cc(&cc);
+
+        // The flags below are GCC-style, so MSVC-style drivers are skipped.
+        let driver = std::path::Path::new(&compiler)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if driver == "cl" || driver == "clang-cl" {
+            eprintln!(
+                "skipping C example compile smoke test: `{}` does not accept GCC-style flags",
+                cc,
+            );
+            return;
+        }
+
+        match Command::new(&compiler).args(&compiler_args).arg("--version").output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                eprintln!(
+                    "skipping C example compile smoke test: `{} --version` failed with {}",
+                    cc, output.status,
+                );
                 return;
             }
-            Err(err) => panic!("failed to probe C compiler `{}`: {}", cc, err),
+            Err(err) => {
+                eprintln!(
+                    "skipping C example compile smoke test: failed to run `{}`: {}",
+                    cc, err,
+                );
+                return;
+            }
         }
 
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -373,7 +421,7 @@ mod tests {
 
         // Compile-only coverage keeps this focused on the public header/example
         // C surface; Rust FFI tests exercise the exported symbol itself.
-        let output = Command::new(compiler)
+        let output = Command::new(&compiler)
             .args(&compiler_args)
             .arg("-std=c11")
             .arg("-Wall")
