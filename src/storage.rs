@@ -405,6 +405,16 @@ fn read_message<R: Read, M: Message + Default>(rw: &mut WriteBackReader<R>) -> s
     Ok(msg)
 }
 
+// Upper bound for a pre-allocation sized by a count read from an artifact.
+const MAX_PREALLOCATED_ITEMS: usize = 4096;
+
+// The count comes from an untrusted header: use it only as a bounded hint,
+// so a malformed artifact fails on the missing data instead of aborting on
+// an impossible allocation.
+fn bounded_capacity(items_num: u32) -> usize {
+    (items_num as usize).min(MAX_PREALLOCATED_ITEMS)
+}
+
 pub fn deserialize_witnesscalc_vm(
     mut r: impl Read) -> std::io::Result<CompiledCircuit>{
 
@@ -421,7 +431,7 @@ pub fn deserialize_witnesscalc_vm(
 
     let md: crate::proto::vm::VmMd = read_message(&mut br)?;
 
-    let mut templates: Vec<Template> = Vec::with_capacity(md.templates_num as usize);
+    let mut templates: Vec<Template> = Vec::with_capacity(bounded_capacity(md.templates_num));
     for template_idx in 0..md.templates_num {
         let tmpl: crate::proto::vm::Template = read_message(&mut br)?;
         templates.push(Template::try_from(&tmpl)
@@ -430,7 +440,7 @@ pub fn deserialize_witnesscalc_vm(
                 format!("template {} is invalid: {}", template_idx, err)))?);
     }
 
-    let mut functions: Vec<Function> = Vec::with_capacity(md.functions_num as usize);
+    let mut functions: Vec<Function> = Vec::with_capacity(bounded_capacity(md.functions_num));
     for function_idx in 0..md.functions_num {
         let func: crate::proto::vm::Function = read_message(&mut br)?;
         functions.push(Function::try_from(&func)
@@ -439,7 +449,7 @@ pub fn deserialize_witnesscalc_vm(
                 format!("function {} is invalid: {}", function_idx, err)))?);
     }
 
-    let mut constants = Vec::with_capacity(md.constants_num as usize);
+    let mut constants = Vec::with_capacity(bounded_capacity(md.constants_num));
     for _ in 0 .. md.constants_num {
         let mut buf = [0u8; 32];
         br.read_exact(&mut buf)?;
@@ -1830,6 +1840,24 @@ mod tests {
 
         let err = deserialize_legacy_err(&mapped_array_legacy_circuit(code));
         assert!(err.contains("with 2 indexes"), "got: {err}");
+    }
+
+    #[test]
+    fn deserialize_vm_rejects_legacy_oversized_item_counts() {
+        let counts: [fn(&mut crate::proto::vm::VmMd); 3] = [
+            |md| md.templates_num = u32::MAX,
+            |md| md.functions_num = u32::MAX,
+            |md| md.constants_num = u32::MAX,
+        ];
+        for set_count in counts {
+            let mut md = crate::proto::vm::VmMd::default();
+            set_count(&mut md);
+            let mut artifact = WITNESSCALC_VM_MAGIC.to_vec();
+            md.encode_length_delimited(&mut artifact).unwrap();
+
+            let err = deserialize_witnesscalc_vm(&artifact[..]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnexpectedEof, "got: {err}");
+        }
     }
 
     #[test]
