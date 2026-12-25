@@ -743,6 +743,39 @@ mod tests {
         assert!(err.contains("got boolean"));
     }
 
+    // The same parsing and diagnostics over the BLS12-381 scalar field: values
+    // are still reduced modulo the prime and errors still carry the input path.
+    #[test]
+    fn test_deserialize_and_flatten_inputs_bls12381() {
+        let ff = Field::new(bls12381_prime);
+
+        // p + 5 as a string, -1, and a JSON number
+        let data = r#"{"input":["52435875175126190479447740508185965837690552500527637822603658699938581184518", "-1", 7]}"#;
+        let res = super::deserialize_and_flatten_inputs::<U255>(data.as_bytes(), &ff).unwrap();
+        let mut want: HashMap<String, Vec<U255>> = HashMap::new();
+        want.insert(String::from("input"), vec![
+            U255::from(5),
+            bls12381_prime - U255::from(1),
+            U255::from(7)]);
+        assert_eq!(res, want);
+
+        let data = r#"{"input":["1", "not-a-field"]}"#;
+        let err = super::deserialize_and_flatten_inputs::<U255>(data.as_bytes(), &ff)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid field value at input[1]"));
+
+        let mut inputs_info = HashMap::new();
+        inputs_info.insert("a".to_string(), (1, 1));
+        inputs_info.insert("b".to_string(), (2, 1));
+        let mut missing = HashMap::new();
+        missing.insert("a".to_string(), vec![U255::from(1)]);
+        let err = super::init_inputs_from_inputs_mapping(&missing, &inputs_info)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing input signal b"));
+    }
+
     // The whole graph path for a prime other than bn128: build a graph over
     // the BLS12-381 scalar field, store it as a .wcd, and calculate the
     // witness through the public entry point.
