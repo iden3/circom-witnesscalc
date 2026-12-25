@@ -5,10 +5,10 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 use num_bigint::BigUint;
-use num_traits::{Num, ToBytes};
+use num_traits::ToBytes;
 use circom_witnesscalc::{ast, calculate_witness_vm2, vm2};
 use circom_witnesscalc::ast::{Expr, FfExpr, I64Expr, I64Operand, Statement, AST};
-use circom_witnesscalc::field::{bn254_prime, Field, FieldOperations, FieldOps};
+use circom_witnesscalc::field::{bls12381_prime, bn254_prime, Field, FieldOperations, FieldOps};
 use circom_witnesscalc::parser::parse;
 use circom_witnesscalc::storage::serialize_witnesscalc_vm2;
 use circom_witnesscalc::vm2::{Circuit, OpCode, InputInfo};
@@ -129,9 +129,13 @@ fn main() {
         }
     };
 
-    let bn254 = BigUint::from_str_radix("21888242871839275222246405745257275088548364400416034343698204186575808495617", 10).unwrap();
+    let bn254 = BigUint::from_bytes_le(&FieldOps::to_le_bytes(&bn254_prime));
+    let bls12381 = BigUint::from_bytes_le(&FieldOps::to_le_bytes(&bls12381_prime));
     if program.prime == bn254 {
         let ff = Field::new(bn254_prime);
+        run(&ff, &program, &args).unwrap();
+    } else if program.prime == bls12381 {
+        let ff = Field::new(bls12381_prime);
         run(&ff, &program, &args).unwrap();
     } else {
         eprintln!("ERROR: Unsupported prime field");
@@ -1333,7 +1337,8 @@ where
 mod tests {
     use circom_witnesscalc::ast::{FfExpr, I64Operand, Statement, I64Expr, Expr};
     use circom_witnesscalc::vm2::disassemble_instruction_to_string;
-    use circom_witnesscalc::field::{bn254_prime, Field, U254};
+    use circom_witnesscalc::field::{bls12381_prime, bn254_prime, Field, U254, U255};
+    use num_traits::Num;
     use super::*;
 
     #[test]
@@ -1561,6 +1566,78 @@ mod tests {
             Box::new(ff(op1)),
             Box::new(ff(op2))
         )
+    }
+
+    // The whole CVM path over the BLS12-381 scalar field: parse a program,
+    // compile it, store it as bytecode, and calculate a witness from the
+    // bytecode. The field is picked from the prime stored in the bytecode.
+    #[test]
+    fn test_compile_and_run_bls12381() {
+        let program_text = r#";; Prime value
+%%prime 52435875175126190479447740508185965837690552500527637822603658699938581184513
+
+;; Memory of signals
+%%signals 5
+
+;; Heap of components
+%%components_heap 1
+
+;; Main template
+%%start Main_0
+
+;; Component creation mode (implicit/explicit)
+%%components explicit
+
+;; Witness (signal list)
+%%witness 0 1 2 3 4
+
+;; Input signals
+%%input 2
+"a" ff 0
+"b" ff 0
+
+%%template Main_0 [ ff 0  ff 0 ] [ ff 0  ff 0 ] [4] [ ]
+x_0 = get_signal i64.2
+x_1 = get_signal i64.3
+x_2 = ff.mul x_0 x_1
+x_3 = ff.add x_2 ff.52435875175126190479447740508185965837690552500527637822603658699938581184512
+set_signal i64.0 x_3
+x_4 = ff.shl x_0 x_1
+set_signal i64.1 x_4
+"#;
+        let program = parse(program_text).unwrap();
+        assert_eq!(
+            BigUint::from_bytes_le(&FieldOps::to_le_bytes(&bls12381_prime)),
+            program.prime);
+
+        let ff = Field::new(bls12381_prime);
+        let circuit = compile(&ff, &program).unwrap();
+        let mut bytecode: Vec<u8> = Vec::new();
+        serialize_witnesscalc_vm2(&mut bytecode, &circuit).unwrap();
+
+        // a = -1 = p - 1, the largest field element
+        let wtns = circom_witnesscalc::calc_witness(
+            r#"{"a": "-1", "b": 2}"#, &bytecode).unwrap();
+
+        let wtns = wtns_file::WtnsFile::<32>::read(wtns.as_slice()).unwrap();
+        assert_eq!(
+            FieldOps::to_le_bytes(&bls12381_prime).as_slice(),
+            wtns.header.prime.as_bytes());
+        let got: Vec<String> = wtns.witness.0.iter()
+            .map(|x| U255::try_from_le_slice(x.as_bytes()).unwrap().to_string())
+            .collect();
+        // Expected values computed outside this crate.
+        let want = vec![
+            "1",
+            // a * b + (p - 1) = p - 3
+            "52435875175126190479447740508185965837690552500527637822603658699938581184510",
+            // ((p - 1) << 2) & (2^255 - 1), reduced mod p
+            "36055366844530468782434484519712001570857233003649705231228258787884630278144",
+            // a = p - 1
+            "52435875175126190479447740508185965837690552500527637822603658699938581184512",
+            "2",
+        ];
+        assert_eq!(want, got);
     }
 
     #[test]
