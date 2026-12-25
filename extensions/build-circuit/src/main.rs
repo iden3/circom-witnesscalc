@@ -18,7 +18,7 @@ use ruint::aliases::U256;
 use type_analysis::check_types::check_types;
 use program_structure::constants::UsefulConstants;
 use circom_witnesscalc::{progress_bar, vm2};
-use circom_witnesscalc::field::{Field, FieldOperations, FieldOps, U254, U64};
+use circom_witnesscalc::field::{Field, FieldOperations, FieldOps, U254, U255, U64};
 use circom_witnesscalc::graph::{Node, Operation, UnoOperation, TresOperation, Nodes, NodeConstErr, NodeIdx, NodesInterface, optimize, MMapNodes, NodesStorage};
 use circom_witnesscalc::storage::serialize_witnesscalc_graph;
 use compiler::hir::very_concrete_program::{BusInstance, FieldInfo};
@@ -475,19 +475,15 @@ fn collect_branch_stores_from_branch<T: FieldOps + 'static, NS: NodesStorage + '
                 if_vars.keys().copied().collect();
             var_keys.extend(else_vars.keys().copied());
             for var_idx in var_keys {
-                let base_value = cmp.vars[var_idx].as_ref().unwrap_or_else(|| panic!(
+                // The value from before the branch is needed only for a side
+                // that does not assign the variable.
+                let prev = || cmp.vars[var_idx].clone().unwrap_or_else(|| panic!(
                     "variable #{} is not set before ternary operation: {}",
-                    var_idx, call_stack.join(" -> "))).clone();
-                let if_value = if if_vars.contains_key(&var_idx) {
-                    if_vars.get(&var_idx).unwrap().clone()
-                } else {
-                    base_value.clone()
-                };
-                let else_value = if else_vars.contains_key(&var_idx) {
-                    else_vars.get(&var_idx).unwrap().clone()
-                } else {
-                    base_value.clone()
-                };
+                    var_idx, call_stack.join(" -> ")));
+                let if_value = if_vars.get(&var_idx).cloned()
+                    .unwrap_or_else(prev);
+                let else_value = else_vars.get(&var_idx).cloned()
+                    .unwrap_or_else(prev);
                 let final_value = {
                     let if_node = node_from_var(&if_value, ctx.nodes);
                     let else_node = node_from_var(&else_value, ctx.nodes);
@@ -1123,11 +1119,15 @@ fn process_instruction<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                     }
 
                     for (var_idx, assign) in var_assigns {
-                        let prev = cmp.vars[var_idx].as_ref().unwrap_or_else(|| panic!(
+                        // The value the variable had before the branch is
+                        // needed only for a side that does not assign it.
+                        // `var x = cond ? a : b;` assigns it on both sides
+                        // and there is no value before.
+                        let prev = || cmp.vars[var_idx].clone().unwrap_or_else(|| panic!(
                             "variable #{} is not set before ternary operation: {}",
-                            var_idx, call_stack.join(" -> "))).clone();
-                        let if_var = assign.if_value.unwrap_or(prev.clone());
-                        let else_var = assign.else_value.unwrap_or(prev.clone());
+                            var_idx, call_stack.join(" -> ")));
+                        let if_var = assign.if_value.unwrap_or_else(prev);
+                        let else_var = assign.else_value.unwrap_or_else(prev);
                         let if_node_idx = node_from_var(&if_var, ctx.nodes);
                         let else_node_idx = node_from_var(&else_var, ctx.nodes);
                         let new_var = if if_node_idx == else_node_idx {
@@ -1368,15 +1368,12 @@ fn run_function<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     fn_vars: &mut Vec<Option<Var<T>>>,
     call_stack: &[String]) -> FnReturn<T> {
 
-    if fn_name.starts_with("sqrt") {
+    let f = find_function(fn_name, ctx.functions);
+    // fn_name is the header (`sqrt_0`): a prefix test on it would also
+    // replace functions like `sqrtOffset`.
+    if f.name == "sqrt" {
         return run_builtin_sqrt(ctx, fn_vars, call_stack);
     }
-
-    // for i in functions {
-    //     println!("Function: {} {}", i.header, i.name);
-    // }
-
-    let f = find_function(fn_name, ctx.functions);
     let mut start: Option<Instant> = None;
     if ctx.print_debug {
         start = Some(Instant::now());
@@ -2449,7 +2446,7 @@ fn run_template<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 
 enum Prime {
     Bn128,
-    // Bls12381,
+    Bls12381,
     Goldilocks,
     Grumpkin,
     // Pallas,
@@ -2461,6 +2458,7 @@ impl Prime {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Bn128 => "bn128",
+            Self::Bls12381 => "bls12381",
             Self::Goldilocks => "goldilocks",
             Self::Grumpkin => "grumpkin",
         }
@@ -2473,6 +2471,7 @@ impl FromStr for Prime {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             s if s == Self::Bn128.as_str() => Ok(Prime::Bn128),
+            s if s == Self::Bls12381.as_str() => Ok(Prime::Bls12381),
             s if s == Self::Goldilocks.as_str() => Ok(Prime::Goldilocks),
             s if s == Self::Grumpkin.as_str() => Ok(Prime::Grumpkin),
             _ => Err(anyhow!("Invalid prime: {}", s).into()),
@@ -2534,7 +2533,7 @@ fn parse_args() -> Args {
         eprintln!("    -i <inputs_file.json>   Path to the inputs file. If provided, the inputs will be used");
         eprintln!("                            to generate the witness. Otherwise, inputs will be set to 0");
         eprintln!("    -p <prime>              The prime field to use. Valid options are 'bn128' (default),");
-        eprintln!("                            'goldilocks', and 'grumpkin'");
+        eprintln!("                            'bls12381', 'goldilocks', and 'grumpkin'");
         eprintln!("    --r1cs <r1cs_file>      Path to the R1CS file. If provided, the R1CS file will be");
         eprintln!("                            saved along with the generated graph");
         eprintln!("    --O0, --O1, --O2        Optimization level for circom. Default is --O2");
@@ -2771,6 +2770,13 @@ fn main() {
         }
         254 => {
             let prime = <U254 as FieldOps>::from_str(
+                circuit.c_producer.prime.as_str()).unwrap();
+            build_graph(
+                prime, circuit.c_producer.prime_str.as_str(), &circuit, &args,
+                &vcp, args.named_temp, &args.temp_dir)
+        }
+        255 => {
+            let prime = <U255 as FieldOps>::from_str(
                 circuit.c_producer.prime.as_str()).unwrap();
             build_graph(
                 prime, circuit.c_producer.prime_str.as_str(), &circuit, &args,
