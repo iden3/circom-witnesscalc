@@ -72,7 +72,11 @@ fn main() {
 
     let start = Instant::now();
 
-    let wtns_bytes = calc_witness(&inputs_data, &wcd_data).unwrap();
+    let wtns_bytes = calc_witness(&inputs_data, &wcd_data)
+        .unwrap_or_else(|e| {
+            eprintln!("ERROR: {}", e);
+            std::process::exit(1);
+        });
 
     let duration = start.elapsed();
     println!("Witness generated in: {:?}", duration);
