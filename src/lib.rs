@@ -24,7 +24,7 @@ use wtns_file::FieldElement;
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
 use indicatif::{ProgressBar, ProgressStyle};
-use crate::field::{bn254_prime, Field, FieldOperations, FieldOps, U254, U64};
+use crate::field::{bls12381_prime, bn254_prime, Field, FieldOperations, FieldOps, U254, U255, U64};
 use crate::storage::proto_deserializer::{deserialize_witnesscalc_graph_from_bytes, InputInfo};
 use crate::storage::{deserialize_witnesscalc_vm2_body, read_witnesscalc_vm2_header, WITNESSCALC_CVM_MAGIC, WITNESSCALC_GRAPH_MAGIC_002, WITNESSCALC_GRAPH_MAGIC_001};
 use crate::vm2::{execute, Circuit, Component};
@@ -124,7 +124,13 @@ pub unsafe extern "C" fn gw_calc_witness(
         libc::memcpy(*wtns_data, witness_data.as_ptr() as *const c_void, witness_data.len());
     }
 
-    prepare_status(status, GW_ERROR_CODE_ERROR, "test error");
+    if !status.is_null() {
+        // gw_free_status accepts a null error_msg.
+        unsafe {
+            (*status).code = GW_ERROR_CODE_OK;
+            (*status).error_msg = std::ptr::null_mut();
+        }
+    }
 
     0
 }
@@ -181,7 +187,7 @@ fn calc_witness_graph(
 
     let start = std::time::Instant::now();
     let (nodes, signals, input_info): (Box<dyn NodesInterface>, Vec<usize>, InputInfo) =
-        deserialize_witnesscalc_graph_from_bytes(graph_data).unwrap();
+        deserialize_witnesscalc_graph_from_bytes(graph_data)?;
     println!("Graph loaded in {:?}", start.elapsed());
 
     let start = std::time::Instant::now();
@@ -189,22 +195,22 @@ fn calc_witness_graph(
     // populate_inputs(&inputs, &input_mapping, &mut inputs_buffer);
     println!("Inputs populated in {:?}", start.elapsed());
 
-    if let Some(nodes) = nodes.as_any().downcast_ref::<Nodes<U254, VecNodes>>() {
+    // The field type was chosen by the deserializer from the prime's bit
+    // length: U254 for bn128 and grumpkin, U255 for bls12381, U64 for
+    // goldilocks.
+    let nodes = nodes.as_any();
+    if let Some(nodes) = nodes.downcast_ref::<Nodes<U254, VecNodes>>() {
         let result = calc_witness_typed(
             nodes, inputs, &signals, &input_info)?;
-        let vec_witness: Vec<FieldElement<32>> = result
-            .iter()
-            .map(|a| TryInto::<[u8; 32]>::try_into(a.as_le_slice()).unwrap().into())
-            .collect();
-        Ok(wtns_from_witness2(vec_witness, nodes.prime()))
-    } else if let Some(nodes) = nodes.as_any().downcast_ref::<Nodes<U64, VecNodes>>() {
+        witness(result, nodes.prime())
+    } else if let Some(nodes) = nodes.downcast_ref::<Nodes<U255, VecNodes>>() {
         let result = calc_witness_typed(
             nodes, inputs, &signals, &input_info)?;
-        let vec_witness: Vec<FieldElement<8>> = result
-            .iter()
-            .map(|a| TryInto::<[u8; 8]>::try_into(a.as_le_slice()).unwrap().into())
-            .collect();
-        Ok(wtns_from_witness2(vec_witness, nodes.prime()))
+        witness(result, nodes.prime())
+    } else if let Some(nodes) = nodes.downcast_ref::<Nodes<U64, VecNodes>>() {
+        let result = calc_witness_typed(
+            nodes, inputs, &signals, &input_info)?;
+        witness(result, nodes.prime())
     } else {
         Err(anyhow!("Invalid nodes type").into())
     }
@@ -478,16 +484,20 @@ pub fn calc_witness_vm2_buf(
     let mut reader = std::io::Cursor::new(&compiled_bytecode);
     let inputs_reader = std::io::Cursor::new(
         inputs_json.as_bytes());
-    let prime = read_witnesscalc_vm2_header(&mut reader).unwrap();
+    let prime = read_witnesscalc_vm2_header(&mut reader)?;
+    let mut witness_buf: Vec<u8> = Vec::new();
     if prime == num_bigint::BigUint::from_bytes_le(&bn254_prime.to_le_bytes_vec()) {
         let ff = Field::new(bn254_prime);
-        let circuit = deserialize_witnesscalc_vm2_body(&mut reader, ff).unwrap();
-        let mut witness_buf: Vec<u8> = Vec::new();
+        let circuit = deserialize_witnesscalc_vm2_body(&mut reader, ff)?;
         calculate_witness_vm2(&circuit, inputs_reader, &mut witness_buf)?;
-        Ok(witness_buf)
+    } else if prime == num_bigint::BigUint::from_bytes_le(&bls12381_prime.to_le_bytes_vec()) {
+        let ff = Field::new(bls12381_prime);
+        let circuit = deserialize_witnesscalc_vm2_body(&mut reader, ff)?;
+        calculate_witness_vm2(&circuit, inputs_reader, &mut witness_buf)?;
     } else {
-        Err("ERROR: Unsupported prime field".into())
+        return Err("ERROR: Unsupported prime field".into());
     }
+    Ok(witness_buf)
 }
 
 pub fn calculate_witness_vm2<T: FieldOps>(
@@ -548,8 +558,9 @@ fn witness<T: FieldOps>(
             let vec_witness: Vec<FieldElement<8>> = witness_signals
                 .iter()
                 .map(|a| {
-                    let a: [u8; 8] = a.to_le_bytes().try_into().unwrap();
-                    a.into()
+                    let mut bs = [0u8; 8];
+                    a.write_le_bytes(&mut bs);
+                    bs.into()
                 })
                 .collect();
             Ok(wtns_from_witness2(vec_witness, prime))
@@ -558,8 +569,9 @@ fn witness<T: FieldOps>(
             let vec_witness: Vec<FieldElement<32>> = witness_signals
                 .iter()
                 .map(|a| {
-                    let a: [u8; 32] = a.to_le_bytes().try_into().unwrap();
-                    a.into()
+                    let mut bs = [0u8; 32];
+                    a.write_le_bytes(&mut bs);
+                    bs.into()
                 })
                 .collect();
             Ok(wtns_from_witness2(vec_witness, prime))
@@ -577,7 +589,10 @@ mod tests {
     use ruint::aliases::U256;
     use ruint::uint;
     use crate::proto::InputNode;
-    use crate::field::{Field, U254, bn254_prime};
+    use crate::field::{Field, FieldOperations, U254, U255, bn254_prime, bls12381_prime};
+    use crate::graph::{Node, Nodes, NodesInterface, Operation, VecNodes};
+    use crate::storage::serialize_witnesscalc_graph;
+    use crate::vm2;
 
     #[test]
     fn test_ok() {
@@ -629,5 +644,98 @@ mod tests {
             U254::from(2),
             U254::from(3)]);
         assert_eq!(res, want);
+    }
+
+    // The whole graph path for a prime other than bn128: build a graph over
+    // the BLS12-381 scalar field, store it as a .wcd, and calculate the
+    // witness through the public entry point.
+    #[test]
+    fn test_calc_witness_bls12381() {
+        let mut nodes = Nodes::new(bls12381_prime, "bls12381", VecNodes::new());
+        nodes.push_noopt(Node::Input(0)); // node 0: the constant-one signal
+        nodes.push_noopt(Node::Input(1)); // node 1: a
+        nodes.push_noopt(Node::Input(2)); // node 2: b
+        let minus_one = (&nodes.ff).parse_str("-1").unwrap();
+        let c = nodes.const_node_idx_from_value(minus_one);
+        assert_eq!(3, c);
+        nodes.push_noopt(Node::Op(Operation::Mul, 1, 2)); // node 4: a * b
+        nodes.push_noopt(Node::Op(Operation::Add, 4, c)); // node 5: a * b - 1
+        nodes.push_noopt(Node::Op(Operation::Shl, 1, 2)); // node 6: a << b
+
+        let input_infos = vec![
+            vm2::InputInfo {
+                name: "a".to_string(),
+                offset: 1,
+                lengths: vec![],
+                type_id: None,
+            },
+            vm2::InputInfo {
+                name: "b".to_string(),
+                offset: 2,
+                lengths: vec![],
+                type_id: None,
+            },
+        ];
+        let witness_signals = [0, 5, 6, 1, 2];
+
+        let mut wcd = Vec::new();
+        serialize_witnesscalc_graph(
+            &mut wcd, &nodes, &witness_signals, &input_infos, &[]).unwrap();
+
+        // a = -1 = p - 1, the largest field element
+        let wtns = super::calc_witness(r#"{"a": "-1", "b": 2}"#, &wcd).unwrap();
+
+        let wtns = wtns_file::WtnsFile::<32>::read(wtns.as_slice()).unwrap();
+        assert_eq!(32, wtns.header.field_size);
+        assert_eq!(
+            bls12381_prime.to_le_bytes_vec().as_slice(),
+            wtns.header.prime.as_bytes());
+
+        let got: Vec<String> = wtns.witness.0.iter()
+            .map(|x| U255::try_from_le_slice(x.as_bytes()).unwrap().to_string())
+            .collect();
+        // Expected values computed outside this crate. The shift is where a
+        // wrong field width would show: (a << 2) is cut to 255 bits before
+        // it is reduced.
+        let want = vec![
+            "1",
+            // a * b - 1 = p - 3
+            "52435875175126190479447740508185965837690552500527637822603658699938581184510",
+            // ((p - 1) << 2) & (2^255 - 1), reduced mod p
+            "36055366844530468782434484519712001570857233003649705231228258787884630278144",
+            // a = p - 1
+            "52435875175126190479447740508185965837690552500527637822603658699938581184512",
+            "2",
+        ];
+        assert_eq!(want, got);
+    }
+
+    // A .wcd the library can not load is an error for the caller: a panic
+    // would abort a process that calls through the C API.
+    #[test]
+    fn test_calc_witness_unsupported_prime() {
+        // 2^128 + 51 has 129 bits: no field type exists for it.
+        let prime = U254::from_str_radix(
+            "340282366920938463463374607431768211507", 10).unwrap();
+        let nodes = Nodes::new(prime, "notacurve", VecNodes::new());
+        let mut wcd = Vec::new();
+        serialize_witnesscalc_graph(&mut wcd, &nodes, &[], &[], &[]).unwrap();
+
+        let err = super::calc_witness("{}", &wcd).unwrap_err();
+        assert_eq!("unsupported prime notacurve: 129 bits", err.to_string());
+    }
+
+    #[test]
+    fn test_calc_witness_vm2_truncated() {
+        for prime in [
+            bn254_prime.to_le_bytes_vec(), bls12381_prime.to_le_bytes_vec()] {
+
+            let mut wcd = crate::storage::WITNESSCALC_CVM_MAGIC.to_vec();
+            assert!(super::calc_witness("{}", &wcd).is_err());
+
+            wcd.push(prime.len() as u8);
+            wcd.extend_from_slice(&prime);
+            assert!(super::calc_witness("{}", &wcd).is_err());
+        }
     }
 }

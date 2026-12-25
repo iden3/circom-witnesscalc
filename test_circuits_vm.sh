@@ -7,7 +7,8 @@ source "${script_dir}/check_witnesscalc.sh"
 
 VM_TAG="vm"
 
-ptau_url="https://storage.googleapis.com/zkevm/ptau/powersOfTau28_hez_final_18.ptau"
+# From the list in the README of snarkjs (https://github.com/iden3/snarkjs#7-prepare-phase-2)
+ptau_url="https://circom.info/powersOfTau28_hez_final_18.ptau"
 
 required_commands=(circom snarkjs curl cargo node cmp)
 
@@ -25,7 +26,8 @@ if [ ! -d "$workdir" ]; then
 	mkdir "$workdir"
 fi
 
-ptau_path="${workdir}/$(basename $ptau_url)"
+default_ptau_path="${workdir}/$(basename "$ptau_url")"
+ptau_path="$default_ptau_path"
 
 print_usage() {
 	echo "Usage: $0 [-p <ptau_file_path>] [-h] [-l <inlcude_path>] [file1 ...]"
@@ -72,10 +74,12 @@ done
 # Shift past the named options to access positional arguments
 shift $((OPTIND - 1))
 
-if [ ! -f "$ptau_path" ]; then
-	echo "Downloading $ptau_url to $ptau_path"
-	curl -L "$ptau_url" -o "$ptau_path"
+# Only the default file is replaced: a file given with -p is the user's.
+replace_invalid_ptau=0
+if [ "$ptau_path" = "$default_ptau_path" ]; then
+	replace_invalid_ptau=1
 fi
+ensure_ptau_file "$ptau_url" "$ptau_path" "$replace_invalid_ptau"
 
 if [ ${#library_paths[@]} -eq 0 ]; then
 	library_paths+=("${script_dir}/test_deps/circomlib/circuits")
