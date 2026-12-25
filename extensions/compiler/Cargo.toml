@@ -7,7 +7,7 @@ edition = "2024"
 compiler = { git = "https://github.com/iden3/circom.git", branch = "master" }
 constraint_generation = { git = "https://github.com/iden3/circom.git", branch = "master" }
 program_structure = { git = "https://github.com/iden3/circom.git", branch = "master" }
-ruint = { version = "1.13.1", features = ["rand", "serde", "num-traits"] }
+ruint = { version = "1.17.1", features = ["rand", "serde", "num-traits"] }
 type_analysis = { git = "https://github.com/iden3/circom.git", branch = "master" }
 circom-witnesscalc = { path = "../.." }
 parser = { git = "https://github.com/iden3/circom.git", branch = "master" }
