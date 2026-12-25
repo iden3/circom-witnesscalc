@@ -793,6 +793,58 @@ mod tests {
         assert!(err.contains("Unsupported graph prime"));
     }
 
+    // The allow-list holds for every field type, not only for U254: a
+    // modulus with the bit length of a supported prime is still rejected.
+    #[test]
+    fn test_calc_witness_rejects_unknown_prime_of_supported_size() {
+        use crate::field::U64;
+
+        // bls12381_prime - 2 has 255 bits.
+        let nodes = Nodes::new(
+            bls12381_prime - U255::from(2), "bls12381", VecNodes::new());
+        let mut bytes = Vec::new();
+        serialize_witnesscalc_graph(&mut bytes, &nodes, &[], &[], &[]).unwrap();
+        let err = calc_witness_err("{}", &bytes);
+        assert!(err.contains("Unsupported graph prime"), "{}", err);
+
+        // 2^64 - 59 has 64 bits.
+        let nodes = Nodes::new(
+            U64::new(18446744073709551557), "goldilocks", VecNodes::new());
+        let mut bytes = Vec::new();
+        serialize_witnesscalc_graph(&mut bytes, &nodes, &[], &[], &[]).unwrap();
+        let err = calc_witness_err("{}", &bytes);
+        assert!(err.contains("Unsupported graph prime"), "{}", err);
+    }
+
+    #[test]
+    fn test_calc_witness_accepts_graph_goldilocks_prime() {
+        use crate::field::U64;
+        use crate::storage::proto_deserializer::deserialize_witnesscalc_graph_from_bytes;
+
+        let prime = U64::new(18446744069414584321);
+        let mut nodes = Nodes::new(prime, "goldilocks", VecNodes::new());
+        let zero = nodes.const_node_idx_from_value(U64::new(0));
+        let one = nodes.const_node_idx_from_value(U64::new(1));
+        // 0 - 1 = p - 1, (p - 1) * (p - 1) = 1
+        let minus_one = nodes.push_noopt(Node::Op(Operation::Sub, zero, one)).0;
+        let sqr = nodes.push_noopt(Node::Op(Operation::Mul, minus_one, minus_one)).0;
+        let signals = [minus_one, sqr];
+
+        let mut bytes = Vec::new();
+        serialize_witnesscalc_graph(&mut bytes, &nodes, &signals, &[], &[]).unwrap();
+
+        let (decoded, _, _) =
+            deserialize_witnesscalc_graph_from_bytes(&bytes).unwrap();
+        let decoded = decoded.as_any().downcast_ref::<Nodes<U64, VecNodes>>()
+            .expect("graph over goldilocks should be loaded as Nodes<U64, _>");
+        assert_eq!(decoded.prime(), prime);
+
+        let wtns = super::calc_witness("{}", &bytes).unwrap();
+        let mut want_bytes = 18446744069414584320u64.to_le_bytes().to_vec();
+        want_bytes.extend_from_slice(&1u64.to_le_bytes());
+        assert!(wtns.ends_with(&want_bytes));
+    }
+
     #[test]
     fn test_graph_v1_input_metadata_overflow_returns_error() {
         let input_list: HashMap<String, Vec<U254>> = HashMap::new();
