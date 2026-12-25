@@ -1,5 +1,5 @@
 use std::io::{Cursor, Error, ErrorKind, Read};
-use crate::field::{bn254_prime, grumpkin_prime, FieldOperations, FieldOps, U254, U64};
+use crate::field::{bls12381_prime, bn254_prime, grumpkin_prime, FieldOperations, FieldOps, U254, U255, U64};
 use crate::graph::{Node, Nodes, NodesInterface, NodesStorage, Operation, TresOperation, UnoOperation, VecNodes};
 use crate::InputSignalsInfo;
 use crate::storage::{deserialize_input_signal_info, read_message, WriteBackReader, WITNESSCALC_GRAPH_MAGIC_002, WITNESSCALC_GRAPH_MAGIC_001};
@@ -71,45 +71,63 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
         ));
     }
 
-    let (prime, curve_name) = if let Some(prime) = &md.prime {
-        (
-            <U254 as FieldOps>::from_le_bytes(prime.value_le.as_slice()).map_err(|err| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    format!("Invalid metadata prime: {}", err),
-                )
-            })?,
-            md.prime_str.as_str(),
-        )
-    } else {
-        (
-            U254::from_str(
-                "21888242871839275222246405745257275088548364400416034343698204186575808495617")
-                .unwrap(),
-            "bn128"
-        )
+    // Files written before the prime was stored in the metadata are bn128.
+    // The prime and its name were added to the format together, so a name
+    // of another prime without the prime itself is a broken file.
+    let (prime_le, curve_name): (Vec<u8>, &str) = match &md.prime {
+        None if md.prime_str.is_empty() || md.prime_str == "bn128" =>
+            (FieldOps::to_le_bytes(&bn254_prime), "bn128"),
+        None => return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("prime {} is not stored in the graph", md.prime_str))),
+        Some(p) => (p.value_le.clone(), md.prime_str.as_str()),
     };
 
-    let outer_nodes: Box<dyn NodesInterface> = match graph_prime_kind(prime) {
-        Some(GraphPrimeKind::Goldilocks) => {
-            let prime = U64::new(GOLDILOCKS_PRIME);
-            let node_storage = VecNodes::new();
-            let mut nodes = Nodes::new(
-                prime, curve_name, node_storage);
-            decode_graph_nodes(bytes, idx, nodes_num, metadata_offset, &mut nodes)?;
-            Box::new(nodes)
+    // The field type is picked by the bit length of the prime. Measure it on
+    // the bytes, before choosing a type: a prime read into a type that is too
+    // narrow for it does not come back as an error. Drop the high zero bytes
+    // first, so the result does not depend on how the prime was padded.
+    let prime_len = prime_le.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    let prime_le = &prime_le[..prime_len];
+    let prime_bits = match prime_le.last() {
+        Some(top) => prime_len * 8 - top.leading_zeros() as usize,
+        None => 0,
+    };
+
+    let invalid_prime = |_| Error::new(
+        ErrorKind::InvalidData,
+        format!("invalid prime {}", curve_name));
+
+    // The graph is untrusted: evaluation is defined only for the primes the
+    // library knows. Another modulus of a supported size (a composite one,
+    // for example) is rejected here instead of failing in field arithmetic.
+    let outer_nodes: Box<dyn NodesInterface> = match prime_bits {
+        64 => {
+            let prime = U64::from_le_bytes(prime_le).map_err(invalid_prime)?;
+            check_supported_prime(prime, &[U64::new(GOLDILOCKS_PRIME)])?;
+            Box::new(decode_nodes(
+                prime, curve_name, bytes, idx, nodes_num, metadata_offset)?)
         }
-        Some(GraphPrimeKind::Bn254) | Some(GraphPrimeKind::Grumpkin) => {
-            let node_storage = VecNodes::new();
-            let mut nodes = Nodes::new(
-                prime, curve_name, node_storage);
-            decode_graph_nodes(bytes, idx, nodes_num, metadata_offset, &mut nodes)?;
-            Box::new(nodes)
+        254 => {
+            let prime = <U254 as FieldOps>::from_le_bytes(prime_le)
+                .map_err(invalid_prime)?;
+            check_supported_prime(prime, &[bn254_prime, grumpkin_prime])?;
+            Box::new(decode_nodes(
+                prime, curve_name, bytes, idx, nodes_num, metadata_offset)?)
         }
-        None => {
+        255 => {
+            let prime = <U255 as FieldOps>::from_le_bytes(prime_le)
+                .map_err(invalid_prime)?;
+            check_supported_prime(prime, &[bls12381_prime])?;
+            Box::new(decode_nodes(
+                prime, curve_name, bytes, idx, nodes_num, metadata_offset)?)
+        }
+        _ => {
             return Err(Error::new(
                 ErrorKind::InvalidData,
-                format!("Unsupported graph prime {}", prime)));
+                format!(
+                    "unsupported prime {}: {} bits",
+                    curve_name, prime_bits)));
         }
     };
 
@@ -145,22 +163,16 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
 
 const GOLDILOCKS_PRIME: u64 = 18446744069414584321;
 
-enum GraphPrimeKind {
-    Bn254,
-    Goldilocks,
-    // Decoded on the same generic U254 path as Bn254.
-    Grumpkin,
-}
+// Returns an error unless `prime` is one of the `supported` primes.
+fn check_supported_prime<T: FieldOps>(
+    prime: T, supported: &[T]) -> Result<(), Error> {
 
-fn graph_prime_kind(prime: U254) -> Option<GraphPrimeKind> {
-    if prime == bn254_prime {
-        Some(GraphPrimeKind::Bn254)
-    } else if prime == U254::from(GOLDILOCKS_PRIME) {
-        Some(GraphPrimeKind::Goldilocks)
-    } else if prime == grumpkin_prime {
-        Some(GraphPrimeKind::Grumpkin)
+    if supported.contains(&prime) {
+        Ok(())
     } else {
-        None
+        Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("Unsupported graph prime {}", prime)))
     }
 }
 
@@ -248,6 +260,18 @@ fn decode_graph_nodes<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     }
 
     Ok(())
+}
+
+// Decodes `nodes_num` length-prefixed Node messages starting at `bytes[idx]`
+// into a new graph over the field defined by `prime`. The nodes must end
+// exactly at `metadata_offset`.
+fn decode_nodes<T: FieldOps + 'static>(
+    prime: T, curve_name: &str, bytes: &[u8], idx: usize, nodes_num: u64,
+    metadata_offset: usize) -> Result<Nodes<T, VecNodes>, Error> {
+
+    let mut nodes = Nodes::new(prime, curve_name, VecNodes::new());
+    decode_graph_nodes(bytes, idx, nodes_num, metadata_offset, &mut nodes)?;
+    Ok(nodes)
 }
 
 #[repr(u8)]

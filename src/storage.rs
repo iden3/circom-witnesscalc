@@ -1047,7 +1047,7 @@ mod tests {
     use crate::graph::{Node, NodesInterface, Operation, TresOperation, UnoOperation, VecNodes};
     use byteorder::ByteOrder;
     use crate::vm::ComponentTmpl;
-    use crate::field::{bn254_prime, FieldOperations, U254, U64};
+    use crate::field::{bls12381_prime, bn254_prime, FieldOperations, U254, U255, U64};
     use crate::InputSignalsInfo;
     use crate::storage::proto_deserializer::{
         decode_node, decode_varint_u32, deserialize_witnesscalc_graph_from_bytes, InputInfo,
@@ -1423,6 +1423,124 @@ mod tests {
 
         let err = deserialize_input_signal_info(&bytes).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    // The field type of a loaded graph is chosen from the bit length of the
+    // prime stored in the file. A graph over the 255-bit BLS12-381 scalar
+    // field must come back as Nodes<U255, _>.
+    #[test]
+    fn test_graph_serialization_bls12381() {
+        let mut nodes = Nodes::new(bls12381_prime, "bls12381", VecNodes::new());
+        nodes.push(Node::Input(0));
+        // -1 is p - 1: it uses all 255 bits and does not fit the 254-bit
+        // type used for bn128.
+        let c = (&nodes.ff).parse_str("-1").unwrap();
+        assert_eq!(255, <U255 as FieldOps>::bit_len(c));
+        nodes.const_node_idx_from_value(c);
+        let c = (&nodes.ff).parse_str("7").unwrap();
+        nodes.const_node_idx_from_value(c);
+        nodes.push_noopt(Node::UnoOp(UnoOperation::Neg, 0));
+        nodes.push_noopt(Node::Op(Operation::Mul, 1, 2));
+        nodes.push_noopt(Node::TresOp(TresOperation::TernCond, 1, 2, 3));
+
+        let witness_signals = vec![4, 1];
+        let input_infos = vec![
+            vm2::InputInfo {
+                name: "sig1".to_string(),
+                offset: 1,
+                lengths: vec![],
+                type_id: None,
+            },
+        ];
+        let types: Vec<vm2::Type> = vec![];
+
+        let mut tmp = Vec::new();
+        serialize_witnesscalc_graph(
+            &mut tmp, &nodes, &witness_signals, &input_infos, &types).unwrap();
+
+        let (nodes_res, witness_signals_res, inputs_info_res) =
+            deserialize_witnesscalc_graph_from_bytes(&tmp).unwrap();
+
+        let nodes_res = nodes_res.as_any();
+        assert!(
+            nodes_res.downcast_ref::<Nodes<U254, VecNodes>>().is_none(),
+            "a 255-bit prime must not be loaded into the 254-bit field type");
+        let nodes_res = nodes_res.downcast_ref::<Nodes<U255, VecNodes>>()
+            .expect("graph over bls12381 should be loaded as Nodes<U255, _>");
+        assert_eq!(&nodes, nodes_res);
+        assert_eq!(bls12381_prime, nodes_res.prime());
+        assert_eq!("bls12381", nodes_res.prime_str());
+
+        assert_eq!(witness_signals, witness_signals_res);
+        let want_inputs_info = InputInfo::V2 {
+            input_info: input_infos,
+            types,
+        };
+        assert_eq!(want_inputs_info, inputs_info_res);
+    }
+
+    // A prime of a size no field type exists for is an error, not a panic.
+    #[test]
+    fn test_graph_deserialization_unsupported_prime() {
+        // 2^128 + 51 has 129 bits (whether it is prime does not matter here).
+        let prime = <U254 as FieldOps>::from_str(
+            "340282366920938463463374607431768211507").unwrap();
+        let nodes = Nodes::new(prime, "notacurve", VecNodes::new());
+
+        let mut tmp = Vec::new();
+        serialize_witnesscalc_graph(&mut tmp, &nodes, &[], &[], &[]).unwrap();
+
+        let err = match deserialize_witnesscalc_graph_from_bytes(&tmp) {
+            Ok(_) => panic!("expected an error for a 129-bit prime"),
+            Err(e) => e,
+        };
+        assert_eq!(std::io::ErrorKind::InvalidData, err.kind());
+        assert_eq!("unsupported prime notacurve: 129 bits", err.to_string());
+    }
+
+    // Files written before the prime was stored in the metadata are bn128.
+    #[test]
+    fn test_graph_deserialization_no_stored_prime() {
+        let mut nodes = Nodes::new(bn254_prime, "bn128", VecNodes::new());
+        nodes.push(Node::Input(0));
+        let c = (&nodes.ff).parse_str("-1").unwrap();
+        nodes.const_node_idx_from_value(c);
+
+        let mut tmp = Vec::new();
+        serialize_witnesscalc_graph(&mut tmp, &nodes, &[1], &[], &[]).unwrap();
+
+        // The file ends with the metadata message and its 8-byte offset.
+        let md_offset_at = tmp.len() - 8;
+        let md_offset = LittleEndian::read_u64(&tmp[md_offset_at..]) as usize;
+        let mut md = crate::proto::GraphMetadata::decode_length_delimited(
+            &tmp[md_offset..md_offset_at]).unwrap();
+        assert!(md.prime.is_some());
+        md.prime = None;
+        md.prime_str = String::new();
+        tmp.truncate(md_offset);
+        md.encode_length_delimited(&mut tmp).unwrap();
+        tmp.extend_from_slice(&(md_offset as u64).to_le_bytes());
+
+        let (nodes_res, witness_signals_res, _) =
+            deserialize_witnesscalc_graph_from_bytes(&tmp).unwrap();
+        let nodes_res = nodes_res.as_any()
+            .downcast_ref::<Nodes<U254, VecNodes>>()
+            .expect("graph without a stored prime should be Nodes<U254, _>");
+        assert_eq!(&nodes, nodes_res);
+        assert_eq!(bn254_prime, nodes_res.prime());
+        assert_eq!("bn128", nodes_res.prime_str());
+        assert_eq!(vec![1], witness_signals_res);
+
+        // The name of another prime without the prime is not a legacy file.
+        tmp.truncate(md_offset);
+        md.prime_str = "bls12381".to_string();
+        md.encode_length_delimited(&mut tmp).unwrap();
+        tmp.extend_from_slice(&(md_offset as u64).to_le_bytes());
+        let err = match deserialize_witnesscalc_graph_from_bytes(&tmp) {
+            Ok(_) => panic!("expected an error for a missing bls12381 prime"),
+            Err(e) => e,
+        };
+        assert_eq!(std::io::ErrorKind::InvalidData, err.kind());
     }
 
     #[test]
