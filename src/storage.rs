@@ -40,7 +40,7 @@ fn read_signal<R: Read>(r: &mut R) -> std::io::Result<vm2::Signal> {
         0 => {
             // Ff signal
             let num_dims = r.read_u32::<LittleEndian>()? as usize;
-            let mut dims = Vec::with_capacity(num_dims);
+            let mut dims = Vec::with_capacity(num_dims.min(MAX_PREALLOCATED_ITEMS));
             for _ in 0..num_dims {
                 dims.push(r.read_u32::<LittleEndian>()? as usize);
             }
@@ -50,7 +50,7 @@ fn read_signal<R: Read>(r: &mut R) -> std::io::Result<vm2::Signal> {
             // Bus signal
             let type_idx = r.read_u32::<LittleEndian>()? as usize;
             let num_dims = r.read_u32::<LittleEndian>()? as usize;
-            let mut dims = Vec::with_capacity(num_dims);
+            let mut dims = Vec::with_capacity(num_dims.min(MAX_PREALLOCATED_ITEMS));
             for _ in 0..num_dims {
                 dims.push(r.read_u32::<LittleEndian>()? as usize);
             }
@@ -86,7 +86,7 @@ fn read_string_vec<R: Read>(r: &mut R) -> std::io::Result<Vec<String>> {
     let total_bytes = r.read_u32::<LittleEndian>()?;
     let count = r.read_u32::<LittleEndian>()? as usize;
 
-    let mut vec = Vec::with_capacity(count);
+    let mut vec = Vec::with_capacity(count.min(MAX_PREALLOCATED_ITEMS));
     let mut bytes_read = 4u32; // count field
 
     for _ in 0..count {
@@ -94,8 +94,7 @@ fn read_string_vec<R: Read>(r: &mut R) -> std::io::Result<Vec<String>> {
         bytes_read += 4;
 
         if value_len > 0 {
-            let mut value_bytes = vec![0u8; value_len];
-            r.read_exact(&mut value_bytes)?;
+            let value_bytes = read_bytes(r.by_ref(), value_len)?;
             bytes_read += value_len as u32;
 
             let value = String::from_utf8(value_bytes)
@@ -393,12 +392,7 @@ fn read_message_length<R: Read>(rw: &mut WriteBackReader<R>) -> std::io::Result<
 
 fn read_message<R: Read, M: Message + Default>(rw: &mut WriteBackReader<R>) -> std::io::Result<M> {
     let ln = read_message_length(rw)?;
-    let mut buf = vec![0u8; ln];
-    let bytes_read = rw.read(&mut buf)?;
-    if bytes_read != ln {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof, "Unexpected EOF"));
-    }
+    let buf = read_bytes(Read::by_ref(rw), ln)?;
 
     let msg = prost::Message::decode(&buf[..])?;
 
@@ -407,6 +401,19 @@ fn read_message<R: Read, M: Message + Default>(rw: &mut WriteBackReader<R>) -> s
 
 // Upper bound for a pre-allocation sized by a count read from an artifact.
 const MAX_PREALLOCATED_ITEMS: usize = 4096;
+
+// Reads exactly `len` bytes. The length comes from an untrusted artifact, so
+// the buffer grows with the data that is really there: a length larger than
+// the file is an error, not an attempt to allocate that much memory.
+fn read_bytes(r: impl Read, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(len.min(MAX_PREALLOCATED_ITEMS));
+    r.take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+    }
+    Ok(buf)
+}
 
 // The count comes from an untrusted header: use it only as a bounded hint,
 // so a malformed artifact fails on the missing data instead of aborting on
@@ -759,19 +766,18 @@ pub fn serialize_input_signal_info(
 
 pub fn deserialize_input_infos<R: Read>(r: &mut R) -> std::io::Result<Vec<vm2::InputInfo>> {
     let num_input_infos = r.read_u32::<LittleEndian>()? as usize;
-    let mut input_infos = Vec::with_capacity(num_input_infos);
+    let mut input_infos = Vec::with_capacity(num_input_infos.min(MAX_PREALLOCATED_ITEMS));
 
     for _ in 0..num_input_infos {
         let name_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut name_bytes = vec![0u8; name_len];
-        r.read_exact(&mut name_bytes)?;
+        let name_bytes = read_bytes(r.by_ref(), name_len)?;
         let name = String::from_utf8(name_bytes)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in input name"))?;
 
         let offset = r.read_u32::<LittleEndian>()? as usize;
 
         let num_lengths = r.read_u32::<LittleEndian>()? as usize;
-        let mut lengths = Vec::with_capacity(num_lengths);
+        let mut lengths = Vec::with_capacity(num_lengths.min(MAX_PREALLOCATED_ITEMS));
         for _ in 0..num_lengths {
             lengths.push(r.read_u32::<LittleEndian>()? as usize);
         }
@@ -779,8 +785,7 @@ pub fn deserialize_input_infos<R: Read>(r: &mut R) -> std::io::Result<Vec<vm2::I
         let has_type_id = r.read_u8()?;
         let type_id = if has_type_id == 1 {
             let type_id_len = r.read_u32::<LittleEndian>()? as usize;
-            let mut type_id_bytes = vec![0u8; type_id_len];
-            r.read_exact(&mut type_id_bytes)?;
+            let type_id_bytes = read_bytes(r.by_ref(), type_id_len)?;
             Some(String::from_utf8(type_id_bytes)
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in type_id"))?)
         } else {
@@ -800,22 +805,20 @@ pub fn deserialize_input_infos<R: Read>(r: &mut R) -> std::io::Result<Vec<vm2::I
 
 pub fn deserialize_types<R: Read>(r: &mut R) -> std::io::Result<Vec<vm2::Type>> {
     let num_types = r.read_u32::<LittleEndian>()? as usize;
-    let mut types = Vec::with_capacity(num_types);
+    let mut types = Vec::with_capacity(num_types.min(MAX_PREALLOCATED_ITEMS));
 
     for _ in 0..num_types {
         let name_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut name_bytes = vec![0u8; name_len];
-        r.read_exact(&mut name_bytes)?;
+        let name_bytes = read_bytes(r.by_ref(), name_len)?;
         let name = String::from_utf8(name_bytes)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in type name"))?;
 
         let num_fields = r.read_u32::<LittleEndian>()? as usize;
-        let mut fields = Vec::with_capacity(num_fields);
+        let mut fields = Vec::with_capacity(num_fields.min(MAX_PREALLOCATED_ITEMS));
 
         for _ in 0..num_fields {
             let field_name_len = r.read_u32::<LittleEndian>()? as usize;
-            let mut field_name_bytes = vec![0u8; field_name_len];
-            r.read_exact(&mut field_name_bytes)?;
+            let field_name_bytes = read_bytes(r.by_ref(), field_name_len)?;
             let field_name = String::from_utf8(field_name_bytes)
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in field name"))?;
 
@@ -833,7 +836,7 @@ pub fn deserialize_types<R: Read>(r: &mut R) -> std::io::Result<Vec<vm2::Type>> 
             let base_type_size = r.read_u32::<LittleEndian>()? as usize;
 
             let num_dims = r.read_u32::<LittleEndian>()? as usize;
-            let mut dims = Vec::with_capacity(num_dims);
+            let mut dims = Vec::with_capacity(num_dims.min(MAX_PREALLOCATED_ITEMS));
             for _ in 0..num_dims {
                 dims.push(r.read_u32::<LittleEndian>()? as usize);
             }
@@ -971,8 +974,7 @@ pub fn read_witnesscalc_vm2_header(
 
     // Read field (prime) - first read the length, then the bytes
     let prime_len = r.read_u8()? as usize;
-    let mut prime_bytes = vec![0u8; prime_len];
-    r.read_exact(&mut prime_bytes)?;
+    let prime_bytes = read_bytes(r.by_ref(), prime_len)?;
 
     Ok(BigUint::from_bytes_le(&prime_bytes))
 }
@@ -985,20 +987,18 @@ pub fn deserialize_witnesscalc_vm2_body<T: FieldOps>(
 
     // Read templates
     let num_templates = r.read_u32::<LittleEndian>()? as usize;
-    let mut templates = Vec::with_capacity(num_templates);
+    let mut templates = Vec::with_capacity(num_templates.min(MAX_PREALLOCATED_ITEMS));
 
     for _ in 0..num_templates {
         // Read template name
         let name_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut name_bytes = vec![0u8; name_len];
-        r.read_exact(&mut name_bytes)?;
+        let name_bytes = read_bytes(r.by_ref(), name_len)?;
         let name = String::from_utf8(name_bytes)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in template name"))?;
 
         // Read code
         let code_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut code = vec![0u8; code_len];
-        r.read_exact(&mut code)?;
+        let code = read_bytes(r.by_ref(), code_len)?;
 
         // Read template metadata
         let signals_num = r.read_u32::<LittleEndian>()? as usize;
@@ -1006,7 +1006,7 @@ pub fn deserialize_witnesscalc_vm2_body<T: FieldOps>(
 
         // Read components
         let num_components = r.read_u32::<LittleEndian>()? as usize;
-        let mut components = Vec::with_capacity(num_components);
+        let mut components = Vec::with_capacity(num_components.min(MAX_PREALLOCATED_ITEMS));
         for _ in 0..num_components {
             let has_value = r.read_u8()?;
             if has_value == 1 {
@@ -1018,13 +1018,13 @@ pub fn deserialize_witnesscalc_vm2_body<T: FieldOps>(
         }
 
         let num_inputs = r.read_u32::<LittleEndian>()? as usize;
-        let mut inputs = Vec::with_capacity(num_inputs);
+        let mut inputs = Vec::with_capacity(num_inputs.min(MAX_PREALLOCATED_ITEMS));
         for _ in 0..num_inputs {
             inputs.push(read_signal(&mut r)?);
         }
         
         let num_outputs = r.read_u32::<LittleEndian>()? as usize;
-        let mut outputs = Vec::with_capacity(num_outputs);
+        let mut outputs = Vec::with_capacity(num_outputs.min(MAX_PREALLOCATED_ITEMS));
         for _ in 0..num_outputs {
             outputs.push(read_signal(&mut r)?);
         }
@@ -1048,14 +1048,13 @@ pub fn deserialize_witnesscalc_vm2_body<T: FieldOps>(
 
     // Read functions
     let num_functions = r.read_u32::<LittleEndian>()? as usize;
-    let mut functions = Vec::with_capacity(num_functions);
+    let mut functions = Vec::with_capacity(num_functions.min(MAX_PREALLOCATED_ITEMS));
     let mut function_registry = HashMap::new();
 
     for idx in 0..num_functions {
         // Read function name
         let name_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut name_bytes = vec![0u8; name_len];
-        r.read_exact(&mut name_bytes)?;
+        let name_bytes = read_bytes(r.by_ref(), name_len)?;
         let name = String::from_utf8(name_bytes)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in function name"))?;
 
@@ -1064,8 +1063,7 @@ pub fn deserialize_witnesscalc_vm2_body<T: FieldOps>(
 
         // Read code
         let code_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut code = vec![0u8; code_len];
-        r.read_exact(&mut code)?;
+        let code = read_bytes(r.by_ref(), code_len)?;
 
         // Read variable name maps
         let ff_variable_names = read_string_vec(&mut r)?;
@@ -1081,7 +1079,7 @@ pub fn deserialize_witnesscalc_vm2_body<T: FieldOps>(
 
     // Read witness
     let num_witness = r.read_u32::<LittleEndian>()? as usize;
-    let mut witness = Vec::with_capacity(num_witness);
+    let mut witness = Vec::with_capacity(num_witness.min(MAX_PREALLOCATED_ITEMS));
     for _ in 0..num_witness {
         witness.push(r.read_u32::<LittleEndian>()? as usize);
     }

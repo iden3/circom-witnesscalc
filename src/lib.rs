@@ -19,7 +19,7 @@ use std::slice::from_raw_parts;
 use anyhow::anyhow;
 use ruint::aliases::U256;
 use ruint::ParseError;
-use crate::graph::{evaluate, Nodes, NodesInterface, NodesStorage, VecNodes};
+use crate::graph::{check_references, evaluate, Nodes, NodesInterface, NodesStorage, VecNodes};
 use wtns_file::FieldElement;
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
@@ -27,9 +27,9 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::field::{bls12381_prime, bn254_prime, Field, FieldOperations, FieldOps, U254, U255, U64};
 use crate::storage::proto_deserializer::{deserialize_witnesscalc_graph_from_bytes, InputInfo};
 use crate::storage::{deserialize_witnesscalc_vm2_body, read_witnesscalc_vm2_header, WITNESSCALC_CVM_MAGIC, WITNESSCALC_GRAPH_MAGIC_002, WITNESSCALC_GRAPH_MAGIC_001};
-use crate::vm2::{execute, Circuit, Component, RuntimeError};
+use crate::vm2::{execute, Circuit, RuntimeError};
 use crate::vm2::InputInfoSliceExt;
-use crate::vm2_setup::{build_component_tree, init_signals, validate_types};
+use crate::vm2_setup::{build_component_tree, init_signals, init_signals_with, validate_types};
 
 pub type InputSignalsInfo = HashMap<String, (usize, usize)>;
 
@@ -232,6 +232,9 @@ fn calc_witness_typed<T: FieldOps, NS: NodesStorage>(
         }
     };
 
+    check_references(
+        &nodes.nodes, inputs.len(), nodes.constants.len(), signals)?;
+
     let result = evaluate(
         &nodes.ff, &nodes.nodes, &inputs, signals, &nodes.constants);
 
@@ -249,28 +252,33 @@ fn init_inputs_from_inputs_mapping<T: FieldOps>(
             inputs_len = idx;
         }
     }
-    let mut inputs = vec![T::zero(); inputs_len];
-    inputs[0] = T::one();
-    let mut inputs_filled = 1;
+    // The offsets and the lengths are read from the graph file and are not
+    // trusted: check that the values fill the inputs before the inputs are
+    // allocated.
+    let mut inputs_filled: usize = 1;
     for (key, value) in input_list {
         match inputs_info.get(key) {
             None => {
                 return Err(anyhow!("Invalid input signal name for the circuit: {}", key).into());
             }
-            Some(&(offset, len)) => {
+            Some(&(_, len)) => {
                 if len != value.len() {
                     return Err(anyhow!("Invalid input signal {} length: {}", key, len).into());
                 }
-                for (i, v) in value.iter().enumerate() {
-                    inputs[offset + i] = *v;
-                    inputs_filled += 1;
-                }
+                inputs_filled += len;
             }
         }
     };
 
     if inputs_filled != inputs_len {
         return Err(anyhow!("Invalid input signal count: {}, expected {}", inputs_filled, inputs_len).into());
+    }
+
+    let mut inputs = vec![T::zero(); inputs_len];
+    inputs[0] = T::one();
+    for (key, value) in input_list {
+        let (offset, _) = inputs_info[key];
+        inputs[offset..offset + value.len()].copy_from_slice(value);
     }
 
     Ok(inputs)
@@ -284,24 +292,31 @@ fn init_inputs_from_v2<T: FieldOps>(
 ) -> Result<Vec<T>, Box<dyn std::error::Error>> {
     let inputs_size = input_info.get_total_size(types)?;
     let min_offset = input_info.min_offset().unwrap_or(0);
-    let signals_num = min_offset.checked_add(inputs_size)
+    let inputs_len = inputs_size.checked_add(1)
         .ok_or(RuntimeError::OperationOverflows)?;
-    let mut component = Component::new(0, 0, vec![], inputs_size, signals_num);
-    let inputs_cursor = Cursor::new(inputs_json.as_bytes());
-    init_signals(inputs_cursor, ff, types, input_info, &mut component)?;
-    let mut component_signals = Vec::with_capacity(signals_num);
-    component.write_all_signals(&mut component_signals);
 
-    let capacity = inputs_size.checked_add(1)
-        .ok_or(RuntimeError::OperationOverflows)?;
-    let mut inputs = Vec::with_capacity(capacity);
-    inputs.push(T::one());
-    inputs.extend(
-        component_signals.iter()
-            .skip(min_offset)
-            .take(inputs_size)
-            .map(|x| x.expect(
-                "[assertion] init_signals should not allow None input signals")));
+    // Input 0 is the constant one, the input signals follow it in the order
+    // of their offsets. The sizes and the offsets are read from the graph
+    // file and are not trusted: the inputs are allocated when the first
+    // value is set, and init_signals_with sets nothing unless the JSON has a
+    // value for every input signal.
+    let mut inputs: Vec<T> = Vec::new();
+    let inputs_cursor = Cursor::new(inputs_json.as_bytes());
+    init_signals_with(
+        inputs_cursor, ff, types, input_info,
+        |signal_idx, value| {
+            if inputs.is_empty() {
+                inputs.resize(inputs_len, T::zero());
+            }
+            // init_signals_with checked the index.
+            inputs[signal_idx - min_offset + 1] = value;
+            Ok(())
+        })?;
+    if inputs.is_empty() {
+        // A circuit without input signals.
+        inputs.push(T::zero());
+    }
+    inputs[0] = T::one();
 
     Ok(inputs)
 }
@@ -599,7 +614,8 @@ mod tests {
     use ruint::uint;
     use crate::proto::InputNode;
     use crate::field::{Field, FieldOperations, U254, U255, bn254_prime, bls12381_prime};
-    use crate::graph::{Node, Nodes, NodesInterface, Operation, VecNodes};
+    use crate::field::{FieldOps, U64};
+    use crate::graph::{Node, Nodes, NodesInterface, Operation, TresOperation, UnoOperation, VecNodes};
     use crate::storage::serialize_witnesscalc_graph;
     use crate::vm2;
     use crate::vm2::{Circuit, Function, OpCode, Template};
@@ -943,6 +959,119 @@ mod tests {
 
         let err = super::calc_witness("{}", &wcd).unwrap_err();
         assert_eq!("unsupported prime notacurve: 129 bits", err.to_string());
+    }
+
+    // A graph with one input signal and the witness [1, a, a * a], stored
+    // as a .wcd file.
+    fn graph_wcd<T: FieldOps + 'static>(
+        prime: T, prime_str: &str, tweak: impl FnOnce(&mut Nodes<T, VecNodes>),
+        witness_signals: &[usize]) -> Vec<u8> {
+
+        let mut nodes = Nodes::new(prime, prime_str, VecNodes::new());
+        nodes.push_noopt(Node::Input(0));
+        nodes.push_noopt(Node::Input(1));
+        nodes.push_noopt(Node::Op(Operation::Mul, 1, 1));
+        tweak(&mut nodes);
+        let input_infos = vec![
+            vm2::InputInfo {
+                name: "a".to_string(),
+                offset: 1,
+                lengths: vec![],
+                type_id: None,
+            },
+        ];
+        let mut wcd = Vec::new();
+        serialize_witnesscalc_graph(
+            &mut wcd, &nodes, witness_signals, &input_infos, &[]).unwrap();
+        wcd
+    }
+
+    fn graph_err<T: FieldOps + 'static>(
+        prime: T, prime_str: &str, tweak: impl FnOnce(&mut Nodes<T, VecNodes>),
+        witness_signals: &[usize]) -> String {
+
+        let wcd = graph_wcd(prime, prime_str, tweak, witness_signals);
+        super::calc_witness(r#"{"a": 3}"#, &wcd).unwrap_err().to_string()
+    }
+
+    // A graph is evaluated by index: the references of a loaded graph are
+    // checked first, for every field type.
+    #[test]
+    fn test_calc_witness_graph_bad_references() {
+        fn check<T: FieldOps + 'static>(prime: T, prime_str: &str) {
+            let wcd = graph_wcd(prime, prime_str, |_| {}, &[0, 1, 2]);
+            super::calc_witness(r#"{"a": 3}"#, &wcd).unwrap();
+
+            // A node may only use the nodes before it.
+            assert_eq!(
+                "node 3 refers to node 3 that is not before it",
+                graph_err(prime, prime_str, |nodes| {
+                    nodes.push_noopt(Node::UnoOp(UnoOperation::Neg, 3));
+                }, &[0, 1, 2]));
+            assert_eq!(
+                "node 3 refers to node 7 that is not before it",
+                graph_err(prime, prime_str, |nodes| {
+                    nodes.push_noopt(Node::Op(Operation::Add, 1, 7));
+                }, &[0, 1, 2]));
+            assert_eq!(
+                "node 3 refers to node 4 that is not before it",
+                graph_err(prime, prime_str, |nodes| {
+                    nodes.push_noopt(
+                        Node::TresOp(TresOperation::TernCond, 0, 1, 4));
+                }, &[0, 1, 2]));
+            // The circuit has two input signals: the constant one and a.
+            assert_eq!(
+                "node 3 refers to input signal 2, the circuit has 2",
+                graph_err(prime, prime_str, |nodes| {
+                    nodes.push_noopt(Node::Input(2));
+                }, &[0, 1, 2]));
+            assert_eq!(
+                "witness signal refers to node 3, the graph has 3",
+                graph_err(prime, prime_str, |_| {}, &[0, 1, 3]));
+        }
+
+        check(bn254_prime, "bn128");
+        check(bls12381_prime, "bls12381");
+        check(
+            <U64 as FieldOps>::from_str("18446744069414584321").unwrap(),
+            "goldilocks");
+    }
+
+    // Any prefix of a graph file and any single damaged byte of it is either
+    // an error or another loadable graph, never a panic.
+    #[test]
+    fn test_calc_witness_graph_damaged() {
+        fn check<T: FieldOps + 'static>(prime: T, prime_str: &str) {
+            let wcd = graph_wcd(prime, prime_str, |nodes| {
+                let c = (&nodes.ff).parse_str("-1").unwrap();
+                let c = nodes.const_node_idx_from_value(c);
+                nodes.push_noopt(Node::Op(Operation::Div, 2, c));
+                nodes.push_noopt(Node::UnoOp(UnoOperation::Neg, 4));
+                nodes.push_noopt(
+                    Node::TresOp(TresOperation::TernCond, 1, 4, 5));
+            }, &[0, 1, 6]);
+            super::calc_witness(r#"{"a": 3}"#, &wcd).unwrap();
+
+            for len in 0..wcd.len() {
+                assert!(
+                    super::calc_witness(r#"{"a": 3}"#, &wcd[..len]).is_err(),
+                    "{}: a file cut to {} bytes was loaded", prime_str, len);
+            }
+
+            for i in 0..wcd.len() {
+                for x in [0x01, 0x80, 0xff] {
+                    let mut wcd = wcd.clone();
+                    wcd[i] ^= x;
+                    let _ = super::calc_witness(r#"{"a": 3}"#, &wcd);
+                }
+            }
+        }
+
+        check(bn254_prime, "bn128");
+        check(bls12381_prime, "bls12381");
+        check(
+            <U64 as FieldOps>::from_str("18446744069414584321").unwrap(),
+            "goldilocks");
     }
 
     #[test]

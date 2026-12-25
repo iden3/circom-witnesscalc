@@ -12,6 +12,24 @@ pub fn init_signals<T: FieldOps, F>(
 where
         for <'a> &'a F: FieldOperations<Type = T> {
 
+    init_signals_with(
+        inputs_json, ff, types, input_infos,
+        |signal_idx, value| component.set_signal(signal_idx, value)
+            .map_err(|e| -> Box<dyn Error> { e }))
+}
+
+/// Reads the input values from JSON and passes every one of them to `set`
+/// with its signal index. `set` is called only if the JSON has a value for
+/// every input signal, and only with the indexes from the first input offset
+/// up to the total size of the inputs after it.
+pub(crate) fn init_signals_with<T: FieldOps, F>(
+    inputs_json: impl std::io::Read, ff: &F, types: &[Type],
+    input_infos: &[InputInfo],
+    mut set: impl FnMut(usize, T) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+        for <'a> &'a F: FieldOperations<Type = T> {
+
     let input_signals = parse_signals_json(inputs_json, ff)?;
 
     if input_infos.is_empty() {
@@ -24,7 +42,17 @@ where
 
     let first_offset = input_infos.min_offset().unwrap();
     let total_inputs = input_infos.get_total_size(types)?;
-    let mut signals_set = vec![false; total_inputs];
+    // The sizes of the inputs come from an untrusted artifact, the values
+    // come from the JSON. With fewer values than input signals, some signal
+    // is missing: it is found among the first `values + 1` signals, so the
+    // memory used here is bounded by the JSON, not by the declared sizes.
+    let all_values_present = input_signals.len() >= total_inputs;
+    let tracked_inputs = if all_values_present {
+        total_inputs
+    } else {
+        input_signals.len() + 1
+    };
+    let mut signals_set = vec![false; tracked_inputs];
 
     for (path, value) in input_signals.iter() {
         let signal_idx = path_to_signal_idx(path, input_infos, types)
@@ -32,14 +60,18 @@ where
 
         let local_idx = signal_idx.checked_sub(first_offset)
             .ok_or(RuntimeError::SignalIndexOutOfBounds)?;
-        if local_idx >= signals_set.len() {
+        if local_idx >= total_inputs {
             return Err(Box::new(RuntimeError::SignalIndexOutOfBounds));
         }
-        if signals_set[local_idx] {
-            return Err(format!("duplicate signal at path {}", path).into());
+        if let Some(is_set) = signals_set.get_mut(local_idx) {
+            if *is_set {
+                return Err(format!("duplicate signal at path {}", path).into());
+            }
+            *is_set = true;
         }
-        signals_set[local_idx] = true;
-        component.set_signal(signal_idx, *value).map_err(|e| -> Box<dyn Error> { e })?;
+        if all_values_present {
+            set(signal_idx, *value)?;
+        }
     }
 
     // Check if any input signals were not provided

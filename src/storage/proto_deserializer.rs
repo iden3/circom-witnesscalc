@@ -29,12 +29,26 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
         return Err(Error::other("Invalid magic"));
     };
 
+    // The magic is followed by the number of nodes, and the file ends with
+    // the offset of the metadata: 8 bytes each.
+    if bytes.len() < idx + 16 {
+        return Err(Error::new(
+            ErrorKind::UnexpectedEof, "graph file is truncated"));
+    }
+
     let nodes_num = u64::from_le_bytes(bytes[idx..idx+8].try_into().unwrap());
     idx += 8;
 
-    let vm_ptr = u64::from_le_bytes(bytes[bytes.len() - 8..bytes.len()]
-        .try_into().unwrap());
-    let r = Cursor::new(&bytes[vm_ptr as usize..]);
+    let md_ptr_at = bytes.len() - 8;
+    let md_ptr = u64::from_le_bytes(bytes[md_ptr_at..].try_into().unwrap());
+    let md_ptr = usize::try_from(md_ptr).ok()
+        .filter(|p| (idx..=md_ptr_at).contains(p))
+        .ok_or_else(|| Error::new(
+            ErrorKind::InvalidData,
+            "metadata offset is outside of the graph file"))?;
+    // The nodes are stored before the metadata.
+    let nodes_bytes = &bytes[..md_ptr];
+    let r = Cursor::new(&bytes[md_ptr..]);
     let mut br = WriteBackReader::new(r);
     let md: crate::proto::GraphMetadata = read_message(&mut br)?;
 
@@ -69,19 +83,19 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
         64 => {
             let prime = U64::from_le_bytes(prime_le).map_err(invalid_prime)?;
             Box::new(decode_nodes(
-                prime, curve_name, bytes, &mut idx, nodes_num)?)
+                prime, curve_name, nodes_bytes, &mut idx, nodes_num)?)
         }
         254 => {
             let prime = <U254 as FieldOps>::from_le_bytes(prime_le)
                 .map_err(invalid_prime)?;
             Box::new(decode_nodes(
-                prime, curve_name, bytes, &mut idx, nodes_num)?)
+                prime, curve_name, nodes_bytes, &mut idx, nodes_num)?)
         }
         255 => {
             let prime = <U255 as FieldOps>::from_le_bytes(prime_le)
                 .map_err(invalid_prime)?;
             Box::new(decode_nodes(
-                prime, curve_name, bytes, &mut idx, nodes_num)?)
+                prime, curve_name, nodes_bytes, &mut idx, nodes_num)?)
         }
         _ => {
             return Err(Error::new(
@@ -122,9 +136,13 @@ fn decode_nodes<T: FieldOps + 'static>(
 
     let mut nodes = Nodes::new(prime, curve_name, VecNodes::new());
     for _ in 0..nodes_num {
+        // `idx` never passes the end of `bytes`.
         let (msg_len, int_len) = decode_varint_u32(&bytes[*idx..])?;
         *idx += int_len;
-        decode_node(&bytes[*idx..*idx+msg_len as usize], &mut nodes)?;
+        let msg = bytes[*idx..].get(..msg_len as usize)
+            .ok_or_else(|| Error::new(
+                ErrorKind::UnexpectedEof, "graph node is truncated"))?;
+        decode_node(msg, &mut nodes)?;
         *idx += msg_len as usize;
     }
     Ok(nodes)
@@ -195,9 +213,9 @@ pub fn decode_node<T: FieldOps + 'static, NS: NodesStorage + 'static>(
         3 => decode_uno_op_node(bytes, nodes),
         4 => decode_duo_op_node(bytes, nodes),
         5 => decode_tres_op_node(bytes, nodes),
-        _ => {
-            panic!("found unknown node")
-        }
+        _ => Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("Unknown node type: {}", field_number))),
     }
 }
 
@@ -510,7 +528,10 @@ fn decode_constant_node<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 fn read_tag(bytes: &[u8]) -> Result<(u32, WireType, usize), Error> {
     let (tag, consumed) = decode_varint_u32(bytes)?;
     let field_number = tag >> 3;
-    let wire_type = TryFrom::<u8>::try_from((tag & 0x7) as u8).unwrap();
+    let wire_type = TryFrom::<u8>::try_from((tag & 0x7) as u8)
+        .map_err(|_| Error::new(
+            ErrorKind::InvalidData,
+            format!("Invalid wire type: {}", tag & 0x7)))?;
     Ok((field_number, wire_type, consumed))
 }
 

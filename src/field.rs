@@ -236,7 +236,7 @@ impl FieldOps for U64 {
     fn inv_mod(self, m: Self) -> Self {
         U64(ruint::aliases::U64::from(self.0)
             .inv_mod(ruint::aliases::U64::from(m.0))
-            .unwrap()
+            .unwrap_or_default()
             .try_into()
             .unwrap())
     }
@@ -297,6 +297,17 @@ macro_rules! impl_field_ops_for_uint {
             }
 
             fn from_le_bytes(v: &[u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+                // try_from_le_slice panics on a value that fits the limbs
+                // but not the bits of the type, so measure the value first.
+                let len = v.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+                let v = &v[..len];
+                let bits = match v.last() {
+                    Some(top) => len * 8 - top.leading_zeros() as usize,
+                    None => 0,
+                };
+                if bits > <$t>::BITS {
+                    return Err(anyhow!("invalid le bytes").into());
+                }
                 <$t>::try_from_le_slice(v).ok_or_else(|| anyhow!("invalid le bytes").into())
             }
 
@@ -321,7 +332,9 @@ macro_rules! impl_field_ops_for_uint {
 
             #[inline]
             fn inv_mod(self, m: Self) -> Self {
-                <$t>::inv_mod(self, m).unwrap()
+                // No inverse exists when the modulus is not a prime: a
+                // loaded file is free to name any number as its prime.
+                <$t>::inv_mod(self, m).unwrap_or(<$t>::ZERO)
             }
 
             #[inline]
@@ -362,6 +375,7 @@ pub trait FieldOps: Sized + Copy + Zero + One + PartialEq + Sub<Output = Self>
 
     fn add_mod(self, rhs: Self, m: Self) -> Self;
     fn mul_mod(self, rhs: Self, m: Self) -> Self;
+    /// The inverse of `self` modulo `m`, or zero if there is none.
     fn inv_mod(self, m: Self) -> Self;
     fn pow_mod(self, exp: Self, m: Self) -> Self;
     fn bit_len(self) -> usize;
@@ -1758,6 +1772,35 @@ mod tests {
         let ff = Field::new(U64(0xFFFFFFFF00000001));
         assert_eq!(U64(0), (&ff).op_duo(Operation::Mod, U64(7), U64(0)));
         assert_eq!(U64(1), (&ff).op_duo(Operation::Mod, U64(7), U64(3)));
+    }
+
+    // Bytes of a value that does not fit the type are an error.
+    #[test]
+    fn test_from_le_bytes_too_large() {
+        assert!(<U254 as FieldOps>::from_le_bytes(&[0xff; 32]).is_err());
+        assert!(<U255 as FieldOps>::from_le_bytes(&[0xff; 32]).is_err());
+        assert!(<U255 as FieldOps>::from_le_bytes(&[0xff; 33]).is_err());
+        // 2^254 does not fit 254 bits, and fits 255.
+        let mut bs = [0u8; 40];
+        bs[31] = 0x40;
+        assert!(<U254 as FieldOps>::from_le_bytes(&bs[..32]).is_err());
+        let want = U255::from(1u64) << 254;
+        assert_eq!(want, <U255 as FieldOps>::from_le_bytes(&bs[..32]).unwrap());
+        // High zero bytes do not count.
+        assert_eq!(want, <U255 as FieldOps>::from_le_bytes(&bs).unwrap());
+        bs[31] = 0x80;
+        assert!(<U255 as FieldOps>::from_le_bytes(&bs[..32]).is_err());
+        assert_eq!(
+            U254::ZERO, <U254 as FieldOps>::from_le_bytes(&[]).unwrap());
+    }
+
+    // A modulus that is not a prime has elements without an inverse.
+    #[test]
+    fn test_inv_mod_no_inverse() {
+        assert_eq!(U255::ZERO, FieldOps::inv_mod(u255("2"), u255("8")));
+        assert_eq!(u255("3"), FieldOps::inv_mod(u255("3"), u255("8")));
+        assert_eq!(U64(0), FieldOps::inv_mod(U64(2), U64(8)));
+        assert_eq!(U64(3), FieldOps::inv_mod(U64(3), U64(8)));
     }
 
     #[test]
