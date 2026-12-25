@@ -396,18 +396,50 @@ mod tests {
         }
     }
 
-    /// Division, integer division, and modulo by zero return zero in both evaluators.
+    /// Division, integer division, and modulo by zero return zero in both evaluators, for
+    /// canonical and non-canonical dividends, with the zero fed as a constant and as an input.
     #[test]
     fn by_zero_matches_baseline() {
+        let zero = U254::from(0u64);
         for op in [Operation::Div, Operation::Idiv, Operation::Mod] {
+            for x in mixed_edge_values() {
+                let mut nodes = VecNodes::default();
+                nodes.push(Node::Constant(0));
+                nodes.push(Node::Constant(1));
+                nodes.push(Node::Op(op, 0, 1));
+                let (base, mont) = run_both(&nodes, &[], &[2], &[x, zero]);
+                assert_eq!(base, mont, "op {op:?} x={x} by constant zero");
+                assert_eq!(mont[0], zero, "op {op:?} x={x} by constant zero");
+
+                let mut nodes = VecNodes::default();
+                nodes.push(Node::Input(0));
+                nodes.push(Node::Input(1));
+                nodes.push(Node::Op(op, 0, 1));
+                let (base, mont) = run_both(&nodes, &[x, zero], &[2], &[]);
+                assert_eq!(base, mont, "op {op:?} x={x} by input zero");
+                assert_eq!(mont[0], zero, "op {op:?} x={x} by input zero");
+            }
+        }
+    }
+
+    /// A remainder by zero on the side of a ternary that is not selected does not disturb
+    /// the selected side: `b == 0 ? 0 : a % b`.
+    #[test]
+    fn guarded_mod_by_zero_matches_baseline() {
+        for b in [0u64, 3] {
             let mut nodes = VecNodes::default();
-            nodes.push(Node::Constant(0));
-            nodes.push(Node::Constant(1));
-            nodes.push(Node::Op(op, 0, 1));
-            let (base, mont) =
-                run_both(&nodes, &[], &[2], &[U254::from(7u64), U254::from(0u64)]);
-            assert_eq!(base, mont, "op {op:?} by zero");
-            assert_eq!(mont[0], U254::from(0u64));
+            nodes.push(Node::Input(0)); // a
+            nodes.push(Node::Input(1)); // b
+            nodes.push(Node::Constant(0)); // 0
+            nodes.push(Node::Op(Operation::Eq, 1, 2));
+            nodes.push(Node::Op(Operation::Mod, 0, 1));
+            nodes.push(Node::TresOp(TresOperation::TernCond, 3, 2, 4));
+            let (base, mont) = run_both(
+                &nodes, &[U254::from(7u64), U254::from(b)], &[5, 4],
+                &[U254::from(0u64)]);
+            assert_eq!(base, mont, "b={b}");
+            let want = U254::from(if b == 0 { 0u64 } else { 7 % b });
+            assert_eq!(mont, vec![want, want], "b={b}");
         }
     }
 

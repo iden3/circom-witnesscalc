@@ -676,6 +676,38 @@ mod tests {
         assert_eq!(witness.witness.0[0].as_bytes(), &expected);
     }
 
+    // A grumpkin graph has the field type of a bn128 graph. It must not be
+    // evaluated in the Montgomery form of the bn254 scalar field.
+    #[test]
+    fn test_calc_witness_grumpkin_uses_generic_evaluator() {
+        let grumpkin_prime = U254::from_str_radix(
+            "21888242871839275222246405745257275088696311157297823662689037894645226208583",
+            10).unwrap();
+        let mut nodes = Nodes::new(grumpkin_prime, "grumpkin", VecNodes::new());
+        let zero = nodes.const_node_idx_from_value(U254::from(0u64));
+        let one = nodes.const_node_idx_from_value(U254::from(1u64));
+        // 0 - 1 = p - 1, (p - 1) * (p - 1) = 1, 1 / (p - 1) = p - 1
+        let minus_one = nodes.push_noopt(Node::Op(Operation::Sub, zero, one)).0;
+        let sqr = nodes.push_noopt(Node::Op(Operation::Mul, minus_one, minus_one)).0;
+        let inv = nodes.push_noopt(Node::Op(Operation::Div, one, minus_one)).0;
+        let signals = [minus_one, sqr, inv];
+
+        let mut wcd = Vec::new();
+        serialize_witnesscalc_graph(&mut wcd, &nodes, &signals, &[], &[]).unwrap();
+        let wtns = super::calc_witness("{}", &wcd).unwrap();
+
+        let wtns = wtns_file::WtnsFile::<32>::read(wtns.as_slice()).unwrap();
+        assert_eq!(
+            grumpkin_prime.to_le_bytes_vec().as_slice(),
+            wtns.header.prime.as_bytes());
+        let got: Vec<U254> = wtns.witness.0.iter()
+            .map(|x| U254::try_from_le_slice(x.as_bytes()).unwrap())
+            .collect();
+        let p_minus_one = grumpkin_prime - U254::from(1u64);
+        assert_ne!(p_minus_one, bn254_prime - U254::from(1u64));
+        assert_eq!(vec![p_minus_one, U254::from(1u64), p_minus_one], got);
+    }
+
     // The whole graph path for a prime other than bn128: build a graph over
     // the BLS12-381 scalar field, store it as a .wcd, and calculate the
     // witness through the public entry point.
