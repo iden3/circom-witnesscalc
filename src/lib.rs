@@ -855,6 +855,76 @@ mod tests {
         assert!(err.contains("outside signal range"));
     }
 
+    // The VM2 checks do not depend on the field: an artifact over the
+    // BLS12-381 scalar field is rejected the same way as one over bn128.
+    #[test]
+    fn calc_witness_rejects_malformed_vm2_bls12381() {
+        fn bls12381_circuit(circuit: Circuit<U254>) -> Circuit<U255> {
+            Circuit {
+                main_template_id: circuit.main_template_id,
+                templates: circuit.templates,
+                functions: circuit.functions,
+                function_registry: circuit.function_registry,
+                field: Field::new(bls12381_prime),
+                witness: circuit.witness,
+                signals_num: circuit.signals_num,
+                input_infos: circuit.input_infos,
+                types: circuit.types,
+            }
+        }
+
+        fn calc(circuit: Circuit<U254>) -> Result<Vec<u8>, String> {
+            let mut artifact = Vec::new();
+            crate::storage::serialize_witnesscalc_vm2(
+                &mut artifact, &bls12381_circuit(circuit)).unwrap();
+            super::calc_witness("{}", &artifact).map_err(|e| e.to_string())
+        }
+
+        let wtns = calc(minimal_vm2_circuit(vec![], vec![0])).unwrap();
+        let wtns = wtns_file::WtnsFile::<32>::read(wtns.as_slice()).unwrap();
+        assert_eq!(
+            bls12381_prime.to_le_bytes_vec().as_slice(),
+            wtns.header.prime.as_bytes());
+        assert_eq!(1, wtns.witness.0.len());
+
+        let err = calc(minimal_vm2_circuit(vec![], vec![3])).unwrap_err();
+        assert!(err.contains("witness index 3 outside signal range"), "{err}");
+
+        let err = calc(minimal_vm2_circuit(
+            vec![OpCode::LoadSignal as u8], vec![])).unwrap_err();
+        assert!(err.contains("Stack is empty"), "{err}");
+
+        let err = calc(minimal_vm2_circuit(
+            vec![OpCode::PushI64 as u8], vec![])).unwrap_err();
+        assert!(err.contains("Code range is out of bounds"), "{err}");
+
+        let mut code = Vec::new();
+        push_i64(&mut code, 0);
+        code.push(OpCode::FfLoad as u8);
+        let err = calc(minimal_vm2_circuit(code, vec![])).unwrap_err();
+        assert!(err.contains("Memory address is out of bounds"), "{err}");
+
+        let mut circuit = minimal_vm2_circuit(vec![], vec![]);
+        circuit.templates[0].outputs = vec![crate::vm2::Signal::Bus(0, vec![])];
+        circuit.types = vec![crate::vm2::Type {
+            name: "b".to_string(),
+            fields: vec![crate::vm2::TypeField {
+                name: "f".to_string(),
+                kind: crate::vm2::TypeFieldKind::Bus(0),
+                offset: 0,
+                base_type_size: 1,
+                dims: vec![],
+            }],
+        }];
+        let err = calc(circuit).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+
+        let mut circuit = minimal_vm2_circuit(vec![], vec![]);
+        circuit.templates.clear();
+        let err = calc(circuit).unwrap_err();
+        assert!(err.contains("Invalid template ID"), "{err}");
+    }
+
     #[test]
     fn test_ok2() {
         let i: InputNode = InputNode {
