@@ -1033,14 +1033,20 @@ mod tests {
     // Mul and Add operations are swapped: the graph has the same number of
     // nodes and inputs but calculates different values.
     fn cache_test_wcd(swap: bool) -> Vec<u8> {
+        cache_test_wcd_over(bn254_prime, "bn128", swap)
+    }
+
+    // The same graph over the field with the given prime.
+    fn cache_test_wcd_over<T: crate::field::FieldOps + 'static>(
+        prime: T, prime_name: &str, swap: bool) -> Vec<u8> {
         use crate::graph::{Node, Nodes, NodesInterface, Operation, TresOperation, UnoOperation, VecNodes};
         let (op1, op2) = if swap {
             (Operation::Add, Operation::Mul)
         } else {
             (Operation::Mul, Operation::Add)
         };
-        let mut nodes = Nodes::new(bn254_prime, "bn128", VecNodes::new());
-        let one = nodes.const_node_idx_from_value(U254::from(1));
+        let mut nodes = Nodes::new(prime, prime_name, VecNodes::new());
+        let one = nodes.const_node_idx_from_value(T::one());
         let a = nodes.push_noopt(Node::Input(1)).0;
         let b = nodes.push_noopt(Node::Input(2)).0;
         let c = nodes.push_noopt(Node::Input(3)).0;
@@ -1184,5 +1190,97 @@ mod tests {
             c[offset..offset + 32].copy_from_slice(&[0xff; 32]);
             cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
         }
+    }
+
+    // The cache over the other field types: U255 for bls12381 and U64 for
+    // goldilocks. With a = 0 the first output is -c, a value close to the
+    // prime: for bls12381 it does not fit the 254 bits of the bn128 type.
+    fn cache_test_other_field<T: crate::field::FieldOps + 'static>(
+        prime: T, prime_name: &str) {
+        let field_bytes = T::BYTES;
+        let prime_bytes = prime.to_le_bytes();
+        assert_eq!(field_bytes, prime_bytes.len());
+
+        let wcd = cache_test_wcd_over(prime, prime_name, false);
+        let base = cache_test_run(&wcd, CACHE_TEST_INPUTS, None);
+        assert_eq!(base.witness, super::calc_witness(CACHE_TEST_INPUTS, &wcd).unwrap());
+        let cache = base.cache.as_deref().unwrap();
+        // header: magic (14), field size, prime size, nodes count, inputs
+        // count, graph hash (32), prime
+        assert_eq!(field_bytes as u32, u32::from_le_bytes(cache[14..18].try_into().unwrap()));
+        assert_eq!(field_bytes as u32, u32::from_le_bytes(cache[18..22].try_into().unwrap()));
+        let values_start = 30 + 32 + field_bytes;
+        assert_eq!(prime_bytes.as_slice(), &cache[30 + 32..values_start]);
+
+        let cases = [
+            CACHE_TEST_INPUTS,
+            r#"{"a": "3", "b": "11", "c": "7"}"#,
+            r#"{"a": "0", "b": "5", "c": "7"}"#,
+            r#"{"a": "0", "b": "13", "c": "17"}"#,
+            r#"{"a": "-1", "b": "-2", "c": "-3"}"#,
+        ];
+        for inputs in cases {
+            let cold = cache_test_run(&wcd, inputs, None);
+            let cached = cache_test_run(&wcd, inputs, Some(cache));
+            assert_eq!(cold.witness, cached.witness, "{}, inputs: {}", prime_name, inputs);
+            assert_eq!(cold.cache, cached.cache, "{}, inputs: {}", prime_name, inputs);
+            // a cache that holds values close to the prime is reused too
+            let cached = cache_test_run(
+                &wcd, CACHE_TEST_INPUTS, Some(cold.cache.as_deref().unwrap()));
+            assert_eq!(base.witness, cached.witness, "{}, inputs: {}", prime_name, inputs);
+            assert_eq!(base.cache, cached.cache, "{}, inputs: {}", prime_name, inputs);
+        }
+        assert_ne!(base.witness, cache_test_run(&wcd, cases[1], None).witness);
+
+        // the witness is over this field: -c is p - 7 for a = 0
+        let wtns = cache_test_run(&wcd, cases[2], Some(cache)).witness;
+        let mut want = prime_bytes.clone();
+        let mut borrow = 7u8;
+        for b in want.iter_mut() {
+            let (v, overflow) = b.overflowing_sub(borrow);
+            *b = v;
+            borrow = overflow as u8;
+        }
+        assert_eq!(0, borrow);
+        // .wtns: 12 bytes of file header, 12 of the section 1 header, field
+        // size, prime, 4 for the witness length, 12 of the section 2 header,
+        // then the witness: the constant one and the first output.
+        let outputs_start = 12 + 12 + 4 + field_bytes + 4 + 12;
+        assert_eq!(&wtns[28..28 + field_bytes], prime_bytes.as_slice());
+        assert_eq!(
+            &wtns[outputs_start + field_bytes..outputs_start + 2 * field_bytes],
+            want.as_slice());
+
+        // a value that is not less than the prime is rejected, also one that
+        // does not fit the field type
+        for offset in [values_start, cache.len() - field_bytes] {
+            let mut c = cache.to_vec();
+            c[offset..offset + field_bytes].copy_from_slice(&prime_bytes);
+            let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+            assert!(err.contains("not a field element"), "{}", err);
+            let mut c = cache.to_vec();
+            c[offset..offset + field_bytes].fill(0xff);
+            let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, &c);
+            assert!(err.contains("not a field element"), "{}", err);
+        }
+
+        // the cache of the same circuit over another field is rejected
+        let other = cache_test_run(&cache_test_wcd(false), CACHE_TEST_INPUTS, None);
+        let err = cache_test_err(&wcd, CACHE_TEST_INPUTS, other.cache.as_deref().unwrap());
+        assert!(
+            err.contains("different circuit graph") || err.contains("field size mismatch"),
+            "{}", err);
+    }
+
+    #[test]
+    fn test_witness_cache_bls12381() {
+        cache_test_other_field(bls12381_prime, "bls12381");
+    }
+
+    #[test]
+    fn test_witness_cache_goldilocks() {
+        // 2^64 - 2^32 + 1
+        cache_test_other_field(
+            crate::field::U64::new(0xffff_ffff_0000_0001), "goldilocks");
     }
 }
