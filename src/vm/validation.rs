@@ -147,7 +147,7 @@ fn validate_component_graph(
 fn validate_instruction_stream(
     code: &[u8], owner: &str, context: CodeContext,
     templates: &[Template], io_map: &TemplateInstanceIOMap,
-    constants_len: usize, function_returns: &[usize]) -> Result<(), String> {
+    constants_len: usize, function_returns: &[Vec<usize>]) -> Result<(), String> {
 
     let mut ip = 0usize;
     // Sorted by construction: offsets are pushed in increasing order.
@@ -293,7 +293,7 @@ fn validate_instruction_stream(
                 let fn_ip = take_operand(
                     code, owner, op, &mut ip, size_of::<u32>())?;
                 let fn_idx = read_u32(code, fn_ip) as usize;
-                let Some(function_return_num) = function_returns.get(fn_idx) else {
+                let Some(function_return_nums) = function_returns.get(fn_idx) else {
                     return Err(format!(
                         "{} has FnCall target {} at ip {}, but only {} functions exist",
                         owner, fn_idx, op_ip, function_returns.len()));
@@ -301,10 +301,13 @@ fn validate_instruction_stream(
                 take_operand(code, owner, op, &mut ip, size_of::<u32>())?;
                 let return_num_ip = take_operand(code, owner, op, &mut ip, size_of::<u32>())?;
                 let return_num = read_u32(code, return_num_ip) as usize;
-                if return_num != *function_return_num {
+                // The count that is really returned depends on the branch
+                // the function takes: it is compared with the count of the
+                // call when the function returns.
+                if !function_return_nums.contains(&return_num) {
                     return Err(format!(
-                        "{} has FnCall return count {} at ip {}, but function {} returns {}",
-                        owner, return_num, op_ip, fn_idx, function_return_num));
+                        "{} has FnCall return count {} at ip {}, but function {} returns {:?}",
+                        owner, return_num, op_ip, fn_idx, function_return_nums));
                 }
             }
             OpCode::FnReturn => {
@@ -371,9 +374,12 @@ fn validate_mapped_signal_operand(
     Ok(())
 }
 
-fn legacy_function_return_arity(code: &[u8], owner: &str) -> Result<usize, String> {
+// The numbers of values the FnReturn instructions of a function return. A
+// function that returns an array may return arrays of different sizes from
+// different branches: circomlib's POSEIDON_C(t) is one.
+fn legacy_function_return_arity(code: &[u8], owner: &str) -> Result<Vec<usize>, String> {
     let mut ip = 0usize;
-    let mut return_num = None;
+    let mut return_nums: Vec<usize> = Vec::new();
     while ip < code.len() {
         let op_ip = ip;
         let op = OpCode::try_from(code[op_ip])
@@ -420,14 +426,8 @@ fn legacy_function_return_arity(code: &[u8], owner: &str) -> Result<usize, Strin
             OpCode::FnReturn => {
                 let return_num_ip = take_operand(code, owner, op, &mut ip, size_of::<u32>())?;
                 let current = read_u32(code, return_num_ip) as usize;
-                match return_num {
-                    Some(expected) if expected != current => {
-                        return Err(format!(
-                            "{} has inconsistent FnReturn counts {} and {}",
-                            owner, expected, current));
-                    }
-                    Some(_) => {}
-                    None => return_num = Some(current),
+                if !return_nums.contains(&current) {
+                    return_nums.push(current);
                 }
             }
             OpCode::NoOp
@@ -461,7 +461,10 @@ fn legacy_function_return_arity(code: &[u8], owner: &str) -> Result<usize, Strin
         }
     }
 
-    return_num.ok_or_else(|| format!("{} falls through without FnReturn", owner))
+    if return_nums.is_empty() {
+        return Err(format!("{} falls through without FnReturn", owner));
+    }
+    Ok(return_nums)
 }
 
 #[derive(Clone, Copy)]

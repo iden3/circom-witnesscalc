@@ -1756,6 +1756,58 @@ mod tests {
         assert!(err.contains("inconsistent stack depths"), "got: {err}");
     }
 
+    // A function may return a different number of values from different
+    // branches, as circomlib's POSEIDON_C does. The count of a call has to
+    // be one of them.
+    #[test]
+    fn deserialize_vm_accepts_legacy_function_return_counts_per_branch() {
+        let call = |return_num: u32| {
+            let mut code = vec![OpCode::FnCall as u8];
+            code.extend(0_u32.to_le_bytes());
+            code.extend(0_u32.to_le_bytes());
+            code.extend(return_num.to_le_bytes());
+            code
+        };
+        let function = || {
+            // if (c) return [c0, c0]; return [c0];
+            let mut code = vec![OpCode::GetConstant8 as u8];
+            code.extend(0_usize.to_le_bytes());
+            code.push(OpCode::JumpIfFalse as u8);
+            code.extend(23_i32.to_le_bytes());
+            for _ in 0..2 {
+                code.push(OpCode::GetConstant8 as u8);
+                code.extend(0_usize.to_le_bytes());
+            }
+            code.push(OpCode::FnReturn as u8);
+            code.extend(2_u32.to_le_bytes());
+            code.push(OpCode::GetConstant8 as u8);
+            code.extend(0_usize.to_le_bytes());
+            code.push(OpCode::FnReturn as u8);
+            code.extend(1_u32.to_le_bytes());
+            Function {
+                name: "f".to_string(),
+                symbol: "f".to_string(),
+                code,
+                line_numbers: vec![],
+            }
+        };
+
+        for return_num in [1, 2] {
+            let mut circuit = minimal_legacy_circuit(
+                call(return_num), vec![], vec![function()]);
+            circuit.constants = vec![U256::from(1u64)];
+            let mut artifact = Vec::new();
+            serialize_witnesscalc_vm(&mut artifact, &circuit).unwrap();
+            deserialize_witnesscalc_vm(&artifact[..]).unwrap();
+        }
+
+        let mut circuit = minimal_legacy_circuit(
+            call(3), vec![], vec![function()]);
+        circuit.constants = vec![U256::from(1u64)];
+        let err = deserialize_legacy_err(&circuit);
+        assert!(err.contains("FnCall return count 3"), "got: {err}");
+    }
+
     #[test]
     fn deserialize_vm_rejects_legacy_function_return_mismatch() {
         let mut code = vec![OpCode::FnCall as u8];

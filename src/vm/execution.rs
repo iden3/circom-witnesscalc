@@ -998,10 +998,11 @@ pub fn execute(
                         panic!("Return instruction inside the component");
                     }
                     Frame::Function { return_num: return_num_local, function, .. } => {
-                        assert_eq!(
-                            *return_num_local, return_num,
-                            "Function {} is supposed to return {} values, but actually returned {}",
-                            function.name, *return_num_local, return_num);
+                        if *return_num_local != return_num {
+                            return Err(format!(
+                                "Function {} is supposed to return {} values, but actually returned {}",
+                                function.name, *return_num_local, return_num));
+                        }
                     }
                 }
 
