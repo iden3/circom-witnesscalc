@@ -877,7 +877,7 @@ impl<T: FieldOps, NS: NodesStorage> PartialEq for Nodes<T, NS> {
             let eq = match (a, b) {
                 (Node::Unknown, Node::Unknown) => true,
                 (Node::Input(a), Node::Input(b)) => a == b,
-                (Node::Constant(a), Node::Constant(b)) => self.constants[a] == self.constants[b],
+                (Node::Constant(a), Node::Constant(b)) => self.constants[a] == other.constants[b],
                 (Node::UnoOp(a, b), Node::UnoOp(c, d)) => a == c && b == d,
                 (Node::Op(a, b, c), Node::Op(d, e, f)) => a == d && b == e && c == f,
                 (Node::TresOp(a, b, c, d), Node::TresOp(e, f, g, h)) => a == e && b == f && c == g && d == h,
