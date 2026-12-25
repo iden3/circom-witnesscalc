@@ -1241,11 +1241,19 @@ where
 
             match ret {
                 FnReturn::FnVar { idx, ln } => {
-                    assert_eq!(
-                        dest_size, *ln,
-                        "function returned {} values but destination expects {}",
-                        ln, dest_size);
-                    for i in 0..dest_size {
+                    // circom allows the size of the returned array to
+                    // differ from the size of the variable it initializes
+                    // (e.g. `var a[200] = f();` where f returns
+                    // `var r[100]`) and only warns that the remaining
+                    // positions are not modified. Only the first
+                    // min(returned, destination) values are well defined:
+                    // circom's C++ witness generator copies exactly that
+                    // many, its wasm one fills the rest of a bigger
+                    // destination with whatever follows the returned array
+                    // in the stack memory of the callee. Do as the C++
+                    // generator does.
+                    let size = dest_size.min(*ln);
+                    for i in 0..size {
                         let v = if let Some(v) = &src_vars[idx + i] {
                             v
                         } else {
