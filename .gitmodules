@@ -7,3 +7,7 @@
 [submodule "test_deps/circomlib"]
 	path = test_deps/circomlib
 	url = https://github.com/iden3/circomlib.git
+[submodule "test_deps/circomlib-bls12381"]
+	path = test_deps/circomlib-bls12381
+	url = https://github.com/iden3/circomlib.git
+	branch = circomlib_buses_bls12381
