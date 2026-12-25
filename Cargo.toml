@@ -44,6 +44,11 @@ winnow = "0.7.7"
 thiserror = "2.0.12"
 bitvec = "1.0.1"
 
+# rand (used by this crate and by ark-std/ruint) needs getrandom, which does
+# not build for wasm32-unknown-unknown without choosing a randomness source.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+
 [profile.release]
 opt-level = 3
 lto = "fat"

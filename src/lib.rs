@@ -13,8 +13,10 @@ pub mod ast;
 pub mod parser;
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
 use std::slice::from_raw_parts;
 use anyhow::anyhow;
 use ruint::aliases::U256;
@@ -41,9 +43,13 @@ pub mod proto {
     }
 }
 
+// The C API is not available on wasm32: build.rs does not generate the
+// bindings and the libc crate has no malloc/memcpy for wasm32-unknown-unknown.
+#[cfg(not(target_arch = "wasm32"))]
 include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 // include!("bindings.rs");
 
+#[cfg(not(target_arch = "wasm32"))]
 fn prepare_status(status: *mut gw_status_t, code: GW_ERROR_CODE, error_msg: &str) {
     if !status.is_null() {
         let bs = error_msg.as_bytes();
@@ -60,6 +66,7 @@ fn prepare_status(status: *mut gw_status_t, code: GW_ERROR_CODE, error_msg: &str
 /// 
 /// This function is unsafe because it dereferences raw pointers and can cause
 /// undefined behavior if misused.
+#[cfg(not(target_arch = "wasm32"))]
 #[no_mangle]
 pub unsafe extern "C" fn gw_calc_witness(
     inputs: *const c_char,
@@ -185,14 +192,20 @@ fn calc_witness_graph(
     inputs: &str,
     graph_data: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 
+    // No timing on wasm32: std::time::Instant::now() panics on
+    // wasm32-unknown-unknown.
+    #[cfg(not(target_arch = "wasm32"))]
     let start = std::time::Instant::now();
     let (nodes, signals, input_info): (Box<dyn NodesInterface>, Vec<usize>, InputInfo) =
         deserialize_witnesscalc_graph_from_bytes(graph_data)?;
+    #[cfg(not(target_arch = "wasm32"))]
     println!("Graph loaded in {:?}", start.elapsed());
 
+    #[cfg(not(target_arch = "wasm32"))]
     let start = std::time::Instant::now();
     // let mut inputs_buffer = get_inputs_buffer(nodes.get_inputs_size());
     // populate_inputs(&inputs, &input_mapping, &mut inputs_buffer);
+    #[cfg(not(target_arch = "wasm32"))]
     println!("Inputs populated in {:?}", start.elapsed());
 
     // The field type was chosen by the deserializer from the prime's bit
@@ -514,9 +527,11 @@ pub fn calculate_witness_vm2<T: FieldOps>(
     #[cfg(feature = "debug_vm2")]
     vm2_setup::debug_component_tree(&component_tree, &circuit.templates);
 
+    #[cfg(not(target_arch = "wasm32"))]
     let start = std::time::Instant::now();
     execute(circuit, &circuit.field, &mut component_tree)
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    #[cfg(not(target_arch = "wasm32"))]
     println!("VM2 executed in {:?}", start.elapsed());
 
     let witness_signals = witness_signals(&component_tree, &circuit.witness);
@@ -532,6 +547,7 @@ fn witness_signals<T: FieldOps>(
     component_tree: &vm2::Component<T>,
     witness_signals: &[usize]) -> Vec<T> {
 
+    #[cfg(not(target_arch = "wasm32"))]
     let start = std::time::Instant::now();
     let signals_num = component_tree.total_signals_len() + 1;
     let mut signals = Vec::with_capacity(signals_num);
@@ -543,6 +559,7 @@ fn witness_signals<T: FieldOps>(
         witness.push(signals[*idx].unwrap_or_else(T::zero));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     println!(
         "Witness signals gathered in {:?}. Total signals: {}, witness signals: {}.",
         start.elapsed(), signals_num, witness.len());
