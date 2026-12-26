@@ -16,6 +16,40 @@ pub struct InputInfo {
     pub type_id: Option<String>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("unknown type error")]
+pub struct UnknownTypeName();
+
+pub trait InputInfoSliceExt {
+    fn get_total_size(&self, types: &[Type]) -> Result<usize, UnknownTypeName>;
+    fn min_offset(&self) -> Option<usize>;
+}
+
+impl InputInfoSliceExt for [InputInfo] {
+    fn get_total_size(&self, types: &[Type]) -> Result<usize, UnknownTypeName> {
+        let mut total_size = 0usize;
+        for i in self {
+            let base_type_size: usize = match &i.type_id {
+                None => 1,
+                Some(type_id) => {
+                    match types.iter().find(|x| &x.name == type_id) {
+                        None => { return Err(UnknownTypeName()); }
+                        Some(t) => t.get_total_size()
+                    }
+                }
+            };
+
+            total_size += i.lengths.iter().product::<usize>()
+                * base_type_size;
+        }
+        Ok(total_size)
+    }
+
+    fn min_offset(&self) -> Option<usize> {
+        self.iter().map(|i| i.offset).min()
+    }
+}
+
 #[repr(u8)]
 #[derive(Debug)]
 pub enum OpCode {
@@ -348,8 +382,8 @@ pub enum OpCode {
     //   -2: number of signals to copy
     CopySignalFromMemory = 58,
     CopyCmpInputsFromMemory = 62,
-    GetBusSignalPosition = 64,
-    GetBusSignalSize = 65,
+    GetBusFieldPosition = 64,
+    GetBusFieldSize = 65,
     OpI64Eq = 66,
     // Inequality comparison (i64.neq)
     // stack_i64:0  contains right operand
@@ -357,8 +391,8 @@ pub enum OpCode {
     // Result (left != right ? 1 : 0) is pushed to stack_i64
     OpI64Neq = 77,
     FfMStoreFromCmpSignal = 67,
-    GetBusSignalType = 68,
-    GetBusSignalDimension = 69,
+    GetBusFieldType = 68,
+    GetBusFieldDimension = 69,
     OpI64Gt = 71,
     OpI64Gte = 72,
     OpI64Eqz = 73,
@@ -512,8 +546,19 @@ fn calculate_signal_size(signal: &Signal, types: &[Type]) -> usize {
         }
         Signal::Bus(type_idx, dims) => {
             let bus_type = &types[*type_idx];
-            let base_size: usize = bus_type.fields.iter().map(|f| f.size).sum();
-            if dims.is_empty() { base_size } else { base_size * dims.iter().product::<usize>() }
+            let bus_size = bus_type.get_total_size();
+            if dims.is_empty() { bus_size } else { bus_size * dims.iter().product::<usize>() }
+        }
+    }
+}
+
+fn calculate_signal_base_size(signal: &Signal, types: &[Type]) -> usize {
+    match signal {
+        Signal::Ff(..) => 1,
+        Signal::Bus(type_idx, ..) => {
+            let bus_type = &types[*type_idx];
+            let base_size: usize = bus_type.get_total_size();
+            base_size
         }
     }
 }
@@ -582,6 +627,8 @@ pub enum RuntimeError {
     StackVariableIsNotSet,
     #[error("Failed to convert from i32 to usize")]
     I32ToUsizeConversion,
+    #[error("Failed to convert from usize to i64")]
+    UsizeToI64Conversion,
     #[error("Signal index is out of bounds")]
     SignalIndexOutOfBounds,
     #[error("Signal is not set:\n{0}")]
@@ -612,6 +659,12 @@ pub enum RuntimeError {
     SignalIdOutOfBounds(usize, usize),
     #[error("Dimension index {0} is out of bounds (signal has {1} dimensions)")]
     DimensionIndexOutOfBounds(usize, usize),
+    #[error("Invalid type ID: {0}")]
+    InvalidTypeId(usize),
+    #[error("Invalid field ID: {1}, type ID: {0}")]
+    InvalidFieldId(usize, usize),
+    #[error("Operation overflows")]
+    OperationOverflows,
     #[error("Attempt divide by zero")]
     AttemptDivideByZeroComponent,
 }
@@ -689,6 +742,13 @@ impl<T: FieldOps> VM<T> {
         self.stack_i64
             .pop().ok_or(RuntimeError::StackUnderflow)?
             .ok_or(RuntimeError::StackVariableIsNotSet)
+    }
+
+    fn push_usize(&mut self, value: usize) -> Result<(), RuntimeError> {
+        let v: i64 = value.try_into()
+            .map_err(|_| RuntimeError::UsizeToI64Conversion)?;
+        self.push_i64(v);
+        Ok(())
     }
 
     fn pop_usize(&mut self) -> Result<usize, RuntimeError> {
@@ -1538,17 +1598,17 @@ where
         OpCode::CopyCmpInputsFromMemory => {
             output.push_str("CopyCmpInputsFromMemory");
         }
-        OpCode::GetBusSignalPosition => {
-            output.push_str("GetBusSignalPosition");
+        OpCode::GetBusFieldPosition => {
+            output.push_str("GetBusFieldPosition");
         }
-        OpCode::GetBusSignalSize => {
-            output.push_str("GetBusSignalSize");
+        OpCode::GetBusFieldSize => {
+            output.push_str("GetBusFieldSize");
         }
-        OpCode::GetBusSignalType => {
-            output.push_str("GetBusSignalType");
+        OpCode::GetBusFieldType => {
+            output.push_str("GetBusFieldType");
         }
-        OpCode::GetBusSignalDimension => {
-            output.push_str("GetBusSignalDimension");
+        OpCode::GetBusFieldDimension => {
+            output.push_str("GetBusFieldDimension");
         }
     }
 
@@ -1605,7 +1665,7 @@ fn get_current_context<'a, T: FieldOps>(
 }
 
 #[cfg(feature = "parallel_components")]
-fn spawn_component_execution<'scope, 'env, F, T: FieldOps>(
+fn spawn_component_execution<'scope, 'env, F, T>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
     circuit: &'env Circuit<T>,
     ff: &'env F,
@@ -1613,7 +1673,7 @@ fn spawn_component_execution<'scope, 'env, F, T: FieldOps>(
 )
 where
     for <'a> &'a F: FieldOperations<Type = T>,
-    T: 'env,
+    T: FieldOps + 'env,
 {
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     let pair2 = Arc::clone(&pair);
@@ -1889,6 +1949,16 @@ where
                     }
                     Some(ref mut c) => {
                         let mut run = false;
+                        #[cfg(feature = "debug_vm2")]
+                        {
+                            let c = c.read().unwrap();
+                            println!(
+                                "StoreCmpSignalCntCheck [S{}]: cmp {} ({}) sig {} = {}, inputs left: {}",
+                                c.signals_start+sig_idx, cmp_idx,
+                                circuit.templates[c.template_id].name, sig_idx,
+                                value, c.number_of_inputs-1);
+                        }
+
                         {
                             let mut c = c.write().unwrap();
                             c.set_signal(sig_idx, value)?;
@@ -1896,14 +1966,6 @@ where
                             if c.number_of_inputs == 0 {
                                 run = true;
                             }
-                        }
-                        #[cfg(feature = "debug_vm2")]
-                        {
-                            let c = c.read().unwrap();
-                            println!(
-                                "StoreCmpSignalCntCheck [S{}]: {}[{}/{}] = {}, inputs left: {}, template: {}",
-                                c.signals_start + sig_idx, cmp_idx, c.signals_start, sig_idx, value,
-                                c.number_of_inputs, circuit.templates[c.template_id].name);
                         }
                         if run {
                             #[cfg(feature = "debug_vm2")]
@@ -1935,18 +1997,20 @@ where
                             Box::new(RuntimeError::UninitializedComponent))
                     }
                     Some(ref mut c) => {
-                        {
-                            let mut c = c.write().unwrap();
-                            c.set_signal(sig_idx, value)?;
-                            c.number_of_inputs -= 1;
-                        }
                         #[cfg(feature = "debug_vm2")]
                         {
                             let c = c.read().unwrap();
                             println!(
-                                "StoreCmpInputCnt [S{}]: {}[{}/{}] = {}, inputs left: {}, template: {}",
-                                c.signals_start + sig_idx, cmp_idx, c.signals_start, sig_idx, value,
-                                c.number_of_inputs, circuit.templates[c.template_id].name);
+                                "StoreCmpInputCnt [S{}]: cmp {} ({}) sig {} = {}, inputs left: {}",
+                                c.signals_start+sig_idx, cmp_idx,
+                                circuit.templates[c.template_id].name, sig_idx,
+                                value, c.number_of_inputs-1);
+                        }
+
+                        {
+                            let mut c = c.write().unwrap();
+                            c.set_signal(sig_idx, value)?;
+                            c.number_of_inputs -= 1;
                         }
                         // Skip the check for c.number_of_inputs == 0 and component execution
                     }
@@ -2719,9 +2783,9 @@ where
                 }
                 
                 let size = if signal_id < num_outputs {
-                    calculate_signal_size(&template.outputs[signal_id], &circuit.types)
+                    calculate_signal_base_size(&template.outputs[signal_id], &circuit.types)
                 } else {
-                    calculate_signal_size(&template.inputs[signal_id - num_outputs], &circuit.types)
+                    calculate_signal_base_size(&template.inputs[signal_id - num_outputs], &circuit.types)
                 };
                 
                 vm.push_i64(size as i64);
@@ -2753,8 +2817,8 @@ where
                 };
 
                 let type_id: i64 = match signal {
-                    Signal::Ff(_) => -1,
-                    Signal::Bus(bus_type_id, _) => *bus_type_id as i64,
+                    Signal::Ff(_) => 0,
+                    Signal::Bus(bus_type_id, _) => *bus_type_id as i64 + 1,
                 };
 
                 vm.push_i64(type_id);
@@ -2802,12 +2866,16 @@ where
                 
                 vm.push_i64(dims[dimension_index] as i64);
             }
-            OpCode::GetBusSignalPosition => {
+            OpCode::GetBusFieldPosition => {
                 let bus_type_id = vm.pop_usize()?;
+                if bus_type_id == 0 {
+                    return Err(Box::new(RuntimeError::InvalidTypeId(0)));
+                }
+                let bus_type_id = bus_type_id - 1;
                 let field_id = vm.pop_usize()?;
 
                 if bus_type_id >= circuit.types.len() {
-                    return Err(Box::new(RuntimeError::InvalidTemplateId(bus_type_id)));
+                    return Err(Box::new(RuntimeError::InvalidTypeId(bus_type_id+1)));
                 }
 
                 let bus_type = &circuit.types[bus_type_id];
@@ -2825,17 +2893,21 @@ where
                 #[cfg(feature = "debug_vm2")]
                 {
                     println!(
-                        "GetBusSignalPosition: bus_type {} field {} => offset {}",
+                        "GetBusFieldPosition: bus_type {} field {} => offset {}",
                         bus_type_id, field_id, position
                     );
                 }
             }
-            OpCode::GetBusSignalSize => {
+            OpCode::GetBusFieldSize => {
                 let bus_type_id = vm.pop_usize()?;
                 let field_id = vm.pop_usize()?;
 
+                if bus_type_id == 0 {
+                    return Err(Box::new(RuntimeError::InvalidTypeId(0)));
+                }
+                let bus_type_id = bus_type_id - 1;
                 if bus_type_id >= circuit.types.len() {
-                    return Err(Box::new(RuntimeError::InvalidTemplateId(bus_type_id)));
+                    return Err(Box::new(RuntimeError::InvalidTypeId(bus_type_id+1)));
                 }
 
                 let bus_type = &circuit.types[bus_type_id];
@@ -2847,57 +2919,71 @@ where
                     )));
                 }
 
-                let size = bus_type.fields[field_id].size;
+                let size = bus_type.fields[field_id].base_type_size;
                 vm.push_i64(size as i64);
 
                 #[cfg(feature = "debug_vm2")]
                 {
                     println!(
-                        "GetBusSignalSize: bus_type {} field {} => size {}",
+                        "GetBusFieldSize: bus_type {} field {} => size {}",
                         bus_type_id, field_id, size
                     );
                 }
             }
-            OpCode::GetBusSignalType => {
+            OpCode::GetBusFieldType => {
                 let bus_type_id = vm.pop_usize()?;
                 let field_id = vm.pop_usize()?;
 
+                if bus_type_id == 0 {
+                    return Err(Box::new(RuntimeError::InvalidTypeId(0)));
+                }
+
+                // type ID 0 is FF. Buses start from index 1
+                let bus_type_id = bus_type_id - 1;
+
                 if bus_type_id >= circuit.types.len() {
-                    return Err(Box::new(RuntimeError::InvalidTemplateId(bus_type_id)));
+                    return Err(Box::new(RuntimeError::InvalidTypeId(bus_type_id+1)));
                 }
 
                 let bus_type = &circuit.types[bus_type_id];
 
                 if field_id >= bus_type.fields.len() {
-                    return Err(Box::new(RuntimeError::SignalIdOutOfBounds(
-                        field_id,
-                        bus_type.fields.len(),
-                    )));
+                    return Err(Box::new(RuntimeError::InvalidFieldId(
+                        bus_type_id + 1, field_id)));
                 }
 
                 let field = &bus_type.fields[field_id];
-                let type_id: i64 = match field.kind {
-                    TypeFieldKind::Ff => -1,
-                    TypeFieldKind::Bus(inner_type_id) => inner_type_id as i64,
+                let type_id = match field.kind {
+                    TypeFieldKind::Ff => 0,
+                    TypeFieldKind::Bus(bus_idx) => bus_idx
+                        .checked_add(1)
+                        .ok_or(Box::new(RuntimeError::OperationOverflows))?,
                 };
 
-                vm.push_i64(type_id);
+                vm.push_usize(type_id)?;
 
                 #[cfg(feature = "debug_vm2")]
                 {
                     println!(
-                        "GetBusSignalType: bus_type {} field {} => type {}",
+                        "GetBusFieldType: bus_type {} field {} => type {}",
                         bus_type_id, field_id, type_id
                     );
                 }
             }
-            OpCode::GetBusSignalDimension => {
+            OpCode::GetBusFieldDimension => {
                 let dimension_idx = vm.pop_usize()?;
                 let field_id = vm.pop_usize()?;
                 let bus_type_id = vm.pop_usize()?;
 
+                if bus_type_id == 0 {
+                    return Err(Box::new(RuntimeError::InvalidTypeId(0)));
+                }
+
+                // type ID 0 is FF. Buses start from index 1
+                let bus_type_id = bus_type_id - 1;
+
                 if bus_type_id >= circuit.types.len() {
-                    return Err(Box::new(RuntimeError::InvalidTemplateId(bus_type_id)));
+                    return Err(Box::new(RuntimeError::InvalidTypeId(bus_type_id+1)));
                 }
 
                 let bus_type = &circuit.types[bus_type_id];
@@ -2924,7 +3010,7 @@ where
 
                 #[cfg(feature = "debug_vm2")]
                 println!(
-                    "GetBusSignalDimension: bus_type={} field={} dim[{}]={}",
+                    "GetBusFieldDimension: bus_type={} field={} dim[{}]={}",
                     bus_type_id, field_id, dimension_idx, dim_length
                 );
             }
@@ -2942,27 +3028,27 @@ where
 
                 for offset in 0..num_signals {
                     let value = component_tree.get_signal(self_sig_idx + offset)?;
+
+                    #[cfg(feature = "debug_vm2")]
+                    {
+                        let c = component_tree.components[cmp_idx]
+                            .as_ref()
+                            .unwrap()
+                            .read().unwrap();
+                        println!(
+                            "CopyCmpInputsFromSelf [S{} -> S{}]: cmp {} ({}) sig {} = {}",
+                            component_tree.signals_start + self_sig_idx + offset,
+                            c.signals_start + cmp_sig_idx + offset,
+                            cmp_idx, circuit.templates[c.template_id].name,
+                            cmp_sig_idx + offset, value);
+                    }
+
                     component_tree.components[cmp_idx]
                         .as_ref()
                         .ok_or(RuntimeError::UninitializedComponent)?
                         .write().unwrap()
                         .set_signal(cmp_sig_idx+offset, value)?;
 
-                    #[cfg(feature = "debug_vm2")]
-                    {
-                        let dst_idx =
-                            component_tree.components[cmp_idx]
-                                .as_ref()
-                                .unwrap()
-                                .read().unwrap()
-                                .signals_start
-                                + cmp_sig_idx + offset;
-                        println!(
-                            "CopyCmpInputsFromSelf [S{} -> S{}]: cmp {} sig {} = {} / {}",
-                            component_tree.signals_start + self_sig_idx + offset,
-                            dst_idx, cmp_idx,
-                            cmp_sig_idx + offset, value, value);
-                    }
                 }
 
                 let mode = flags & 0b11;
@@ -2992,11 +3078,10 @@ where
                         .as_ref().unwrap()
                         .read().unwrap();
                     println!(
-                        "CopyCmpInputsFromSelf: cmp {} inputs left: {}, template: {}",
-                        cmp_idx, c.number_of_inputs,
-                        circuit.templates[c.template_id].name);
+                        "CopyCmpInputsFromSelf: cmp {} ({}) inputs left: {}",
+                        cmp_idx, circuit.templates[c.template_id].name,
+                        c.number_of_inputs);
                 }
-
 
                 if should_run {
                     #[cfg(feature = "debug_vm2")]
@@ -3333,21 +3418,41 @@ where
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Type {
     pub name: String,
     pub fields: Vec<TypeField>,
 }
 
+impl Type {
+    pub fn get_total_size(&self) -> usize {
+        self.fields.iter().map(|f| f.get_total_size()).sum()
+    }
+}
+
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct TypeField {
     pub name: String,
     pub kind: TypeFieldKind,
     pub offset: usize,
-    pub size: usize,
+    pub base_type_size: usize,
     pub dims: Vec<usize>,
 }
 
+impl TypeField {
+    pub fn get_total_size(&self) -> usize {
+        let dim_product: usize = self.dims.iter().product();
+        if dim_product == 0 {
+            self.base_type_size
+        } else {
+            self.base_type_size * dim_product
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum TypeFieldKind {
     Ff,
     Bus(usize), // Index into the types vector
@@ -3378,7 +3483,7 @@ impl TypeField {
                 },
             },
             offset: ast_field.offset,
-            size: ast_field.size,
+            base_type_size: ast_field.base_type_size,
             dims: ast_field.dims.clone(),
         }
     }

@@ -5,10 +5,10 @@ use std::fs::File;
 use std::io::Write;
 use std::time::Instant;
 use num_bigint::BigUint;
-use num_traits::{Num, ToBytes};
+use num_traits::ToBytes;
 use circom_witnesscalc::{ast, calculate_witness_vm2, vm2};
 use circom_witnesscalc::ast::{Expr, FfExpr, I64Expr, I64Operand, Statement, AST};
-use circom_witnesscalc::field::{bn254_prime, Field, FieldOperations, FieldOps};
+use circom_witnesscalc::field::{bls12381_prime, bn254_prime, Field, FieldOperations, FieldOps};
 use circom_witnesscalc::parser::parse;
 use circom_witnesscalc::storage::serialize_witnesscalc_vm2;
 use circom_witnesscalc::vm2::{Circuit, OpCode, InputInfo};
@@ -129,9 +129,13 @@ fn main() {
         }
     };
 
-    let bn254 = BigUint::from_str_radix("21888242871839275222246405745257275088548364400416034343698204186575808495617", 10).unwrap();
+    let bn254 = BigUint::from_bytes_le(&FieldOps::to_le_bytes(&bn254_prime));
+    let bls12381 = BigUint::from_bytes_le(&FieldOps::to_le_bytes(&bls12381_prime));
     if program.prime == bn254 {
         let ff = Field::new(bn254_prime);
+        run(&ff, &program, &args).unwrap();
+    } else if program.prime == bls12381 {
+        let ff = Field::new(bls12381_prime);
         run(&ff, &program, &args).unwrap();
     } else {
         eprintln!("ERROR: Unsupported prime field");
@@ -193,8 +197,8 @@ fn build_input_info(
     let outputs_count = calculate_outputs_count(&main_template.outputs, types)?;
     
     let mut input_infos = Vec::new();
-    let mut current_offset = outputs_count + 1; // signal #0 is always 1
-    
+    let mut current_offset = outputs_count; // signal #0 is always 1
+
     // Process each input from the AST
     for input in inputs {
         let lengths = match &input.signal {
@@ -238,21 +242,10 @@ fn calculate_signal_size(signal: &ast::Signal, types: &[ast::Type]) -> Result<us
         ast::Signal::Bus(bus_type, dims) => {
             let type_def = types.iter().find(|t| t.name == *bus_type)
                 .ok_or_else(|| Box::new(CompilationError::BusTypeNotFound(bus_type.clone())))?;
-            let base_size = calculate_bus_size(type_def, types);
+            let base_size = type_def.get_total_size();
             Ok(if dims.is_empty() { base_size } else { base_size * dims.iter().product::<usize>() })
         }
     }
-}
-
-fn calculate_bus_size(bus_type: &ast::Type, _all_types: &[ast::Type]) -> usize {
-    let mut total_size = 0;
-
-    for field in &bus_type.fields {
-        // The size field already contains the total size for this field
-        total_size += field.size;
-    }
-
-    total_size
 }
 
 #[cfg(feature = "debug_vm2")]
@@ -624,26 +617,26 @@ where
             operand_i64(ctx, template_id);
             ctx.code.push(OpCode::GetTemplateSignalDimension as u8);
         }
-        I64Expr::GetBusSignalPosition(template_id, signal_id) => {
+        I64Expr::GetBusFieldPosition(template_id, signal_id) => {
             operand_i64(ctx, signal_id);
             operand_i64(ctx, template_id);
-            ctx.code.push(OpCode::GetBusSignalPosition as u8);
+            ctx.code.push(OpCode::GetBusFieldPosition as u8);
         }
-        I64Expr::GetBusSignalSize(template_id, signal_id) => {
+        I64Expr::GetBusFieldSize(template_id, signal_id) => {
             operand_i64(ctx, signal_id);
             operand_i64(ctx, template_id);
-            ctx.code.push(OpCode::GetBusSignalSize as u8);
+            ctx.code.push(OpCode::GetBusFieldSize as u8);
         }
-        I64Expr::GetBusSignalType(template_id, signal_id) => {
+        I64Expr::GetBusFieldType(template_id, signal_id) => {
             operand_i64(ctx, signal_id);
             operand_i64(ctx, template_id);
-            ctx.code.push(OpCode::GetBusSignalType as u8);
+            ctx.code.push(OpCode::GetBusFieldType as u8);
         }
-        I64Expr::GetBusSignalDimension(template_id, signal_id, dimension_index) => {
-            operand_i64(ctx, signal_id);
-            operand_i64(ctx, template_id);
+        I64Expr::GetBusFieldDimension(bus_type_id, field_id, dimension_index) => {
+            operand_i64(ctx, bus_type_id);
+            operand_i64(ctx, field_id);
             operand_i64(ctx, dimension_index);
-            ctx.code.push(OpCode::GetBusSignalDimension as u8);
+            ctx.code.push(OpCode::GetBusFieldDimension as u8);
         }
     }
     Ok(())
@@ -1223,7 +1216,7 @@ where
         Statement::Assignment { name, value } => {
             compile_assignment(ctx, ff, name, value)?;
         }
-        Statement::CopyCmpInputFromSelf { cmp_idx, cmp_sig_idx, self_sig_idx, size, mode } => {
+        Statement::CopyCmpInputsFromSelf { cmp_idx, cmp_sig_idx, self_sig_idx, size, mode } => {
             operand_i64(ctx, size);
             operand_i64(ctx, self_sig_idx);
             operand_i64(ctx, cmp_sig_idx);
@@ -1424,7 +1417,8 @@ where
 mod tests {
     use circom_witnesscalc::ast::{FfExpr, I64Operand, Statement, I64Expr, Expr};
     use circom_witnesscalc::vm2::disassemble_instruction_to_string;
-    use circom_witnesscalc::field::{bn254_prime, Field, U254};
+    use circom_witnesscalc::field::{bls12381_prime, bn254_prime, Field, U254, U255};
+    use num_traits::Num;
     use super::*;
 
     #[test]
@@ -1517,8 +1511,8 @@ mod tests {
     }
 
     fn capture_disassembly(
-        name: &str, code: &[u8], ff_variable_names: &Vec<String>,
-        i64_variable_names: &Vec<String>) -> String {
+        name: &str, code: &[u8], ff_variable_names: &[String],
+        i64_variable_names: &[String]) -> String {
 
         let mut actual_output = String::new();
         let mut ip: usize = 0;
@@ -1654,6 +1648,78 @@ mod tests {
         )
     }
 
+    // The whole CVM path over the BLS12-381 scalar field: parse a program,
+    // compile it, store it as bytecode, and calculate a witness from the
+    // bytecode. The field is picked from the prime stored in the bytecode.
+    #[test]
+    fn test_compile_and_run_bls12381() {
+        let program_text = r#";; Prime value
+%%prime 52435875175126190479447740508185965837690552500527637822603658699938581184513
+
+;; Memory of signals
+%%signals 5
+
+;; Heap of components
+%%components_heap 1
+
+;; Main template
+%%start Main_0
+
+;; Component creation mode (implicit/explicit)
+%%components explicit
+
+;; Witness (signal list)
+%%witness 0 1 2 3 4
+
+;; Input signals
+%%input 2
+"a" ff 0
+"b" ff 0
+
+%%template Main_0 [ ff 0  ff 0 ] [ ff 0  ff 0 ] [4] [ ]
+x_0 = get_signal i64.2
+x_1 = get_signal i64.3
+x_2 = ff.mul x_0 x_1
+x_3 = ff.add x_2 ff.52435875175126190479447740508185965837690552500527637822603658699938581184512
+set_signal i64.0 x_3
+x_4 = ff.shl x_0 x_1
+set_signal i64.1 x_4
+"#;
+        let program = parse(program_text).unwrap();
+        assert_eq!(
+            BigUint::from_bytes_le(&FieldOps::to_le_bytes(&bls12381_prime)),
+            program.prime);
+
+        let ff = Field::new(bls12381_prime);
+        let circuit = compile(&ff, &program).unwrap();
+        let mut bytecode: Vec<u8> = Vec::new();
+        serialize_witnesscalc_vm2(&mut bytecode, &circuit).unwrap();
+
+        // a = -1 = p - 1, the largest field element
+        let wtns = circom_witnesscalc::calc_witness(
+            r#"{"a": "-1", "b": 2}"#, &bytecode).unwrap();
+
+        let wtns = wtns_file::WtnsFile::<32>::read(wtns.as_slice()).unwrap();
+        assert_eq!(
+            FieldOps::to_le_bytes(&bls12381_prime).as_slice(),
+            wtns.header.prime.as_bytes());
+        let got: Vec<String> = wtns.witness.0.iter()
+            .map(|x| U255::try_from_le_slice(x.as_bytes()).unwrap().to_string())
+            .collect();
+        // Expected values computed outside this crate.
+        let want = vec![
+            "1",
+            // a * b + (p - 1) = p - 3
+            "52435875175126190479447740508185965837690552500527637822603658699938581184510",
+            // ((p - 1) << 2) & (2^255 - 1), reduced mod p
+            "36055366844530468782434484519712001570857233003649705231228258787884630278144",
+            // a = p - 1
+            "52435875175126190479447740508185965837690552500527637822603658699938581184512",
+            "2",
+        ];
+        assert_eq!(want, got);
+    }
+
     #[test]
     fn test_build_input_info() {
         // Parse the example CVM file
@@ -1735,24 +1801,49 @@ x_11 = get_signal i64.16
         let expected = vec![
             InputInfo {
                 name: "a".to_string(),
-                offset: 11,
+                offset: 10,
                 lengths: vec![5],
                 type_id: None,
             },
             InputInfo {
                 name: "inB".to_string(),
-                offset: 16,
+                offset: 15,
                 lengths: vec![],
                 type_id: None,
             },
             InputInfo {
                 name: "v".to_string(),
-                offset: 17,
+                offset: 16,
                 lengths: vec![],
                 type_id: Some("bus_2".to_string()),
             },
         ];
 
         assert_eq!(input_infos, expected);
+    }
+
+    #[test]
+    fn test_calculate_bus_size() {
+        let tp = ast::Type {
+            name: "bus_0".to_string(),
+            fields: vec![
+                ast::TypeField{
+                    name: "x".to_string(),
+                    kind: ast::TypeFieldKind::Ff,
+                    offset: 0,
+                    base_type_size: 1,
+                    dims: vec![2],
+                },
+                ast::TypeField{
+                    name: "y".to_string(),
+                    kind: ast::TypeFieldKind::Ff,
+                    offset: 2,
+                    base_type_size: 1,
+                    dims: vec![],
+                },
+            ],
+        };
+        let res = tp.get_total_size();
+        assert_eq!(res, 3); // x[2] (2 elements) + y (1 element) = 3
     }
 }
