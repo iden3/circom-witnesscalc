@@ -47,6 +47,18 @@ cargo run --package circom-witnesscalc --bin build-circuit <path_to_circuit.circ
 
 Run `./build-circuit --help` to see the available options.
 
+The crate builds on a stock Rust toolchain with no extra system packages for
+protobuf or C binding generation. The protobuf Rust types and C FFI bindings
+(`src/proto/` and `src/bindings.rs`) are committed.
+
+The files in `src/proto/` are generated from `protos/*.proto`; do not edit them
+by hand. After changing a `.proto` file, regenerate them (this needs `protoc`
+and `rustfmt`) and commit the result:
+
+```shell
+make regenerate-proto
+```
+
 ### Prime fields
 
 By default the circuit is built over the `bn128` scalar field. Use `-p <prime>`
@@ -73,8 +85,6 @@ Note that a circuit is not automatically meaningful over another field. In
 Jubjub, EdDSA, Poseidon and MiMC constants, `AliasCheck`, `Sign`, …) are written
 for `bn128`: over another field they need a version of the library that
 supports it.
-
-To build on Ubuntu you need to install `clang-19` and `protobuf-compiler` packages.
 
 ## Calculate witness from circuit graph created on previous step
 
@@ -181,12 +191,10 @@ It may be somewhere like `~/Library/Android/sdk/ndk/26.2.11394342`.
 ```shell
 CC=${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android29-clang \
 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=${CC} \
-CLANG_PATH=${CC} \
 cargo build --target aarch64-linux-android --release
 
 CC=${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/darwin-x86_64/bin/x86_64-linux-android29-clang \
 CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=${CC} \
-CLANG_PATH=${CC} \
 cargo build --target x86_64-linux-android --release
 ```
 

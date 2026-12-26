@@ -1,43 +1,40 @@
-use std::io::Result;
-use std::path::{Path, PathBuf};
-
-fn main() -> Result<()> {
-    // Generate protobuf bindings
-    let empty_array: &[&Path] = &[];
-    println!("cargo:rerun-if-changed=protos/messages.proto");
-    prost_build::compile_protos(&["protos/messages.proto"], empty_array)?;
-    println!("cargo:rerun-if-changed=protos/vm.proto");
-    prost_build::compile_protos(&["protos/vm.proto"], empty_array)?;
+fn main() {
+    #[cfg(feature = "regenerate-proto")]
+    regenerate_proto();
 
     if let Ok(target_os) = std::env::var("CARGO_CFG_TARGET_OS") {
         if target_os == "android" {
             setup_android_environment()
         }
     }
+}
 
-    // The bindgen::Builder is the main entry point
-    // to bindgen, and lets you build up options for
-    // the resulting bindings.
-    let bindings = bindgen::Builder::default()
-        // The input header we would like to generate
-        // bindings for.
-        .header("include/graph_witness.h")
-        .allowlist_type("gw_status_t")
-        // Tell cargo to invalidate the built crate whenever any of the
-        // included header files changed.
-        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
-        // Finish the builder and generate the bindings.
-        .generate()
-        // Unwrap the Result and panic on failure.
-        .expect("Unable to generate bindings");
+// Regenerates the committed protobuf modules in src/proto/ from protos/*.proto.
+// Opt-in (requires protoc); normal builds use the committed files as is.
+#[cfg(feature = "regenerate-proto")]
+fn regenerate_proto() {
+    let empty_array: &[&std::path::Path] = &[];
+    let mut config = prost_build::Config::new();
+    config.out_dir("src/proto");
+    println!("cargo:rerun-if-changed=protos/messages.proto");
+    config
+        .compile_protos(&["protos/messages.proto"], empty_array)
+        .expect("Unable to generate protobuf code for protos/messages.proto");
+    println!("cargo:rerun-if-changed=protos/vm.proto");
+    config
+        .compile_protos(&["protos/vm.proto"], empty_array)
+        .expect("Unable to generate protobuf code for protos/vm.proto");
 
-    // Write the bindings to the $OUT_DIR/bindings.rs file.
-    let out_path = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    bindings
-        .write_to_file(out_path.join("bindings.rs"))
-        .expect("Couldn't write bindings!");
-
-    Ok(())
+    // Keep the committed files in rustfmt style, so that regenerating from
+    // unchanged .proto files produces no diff.
+    println!("cargo:rerun-if-changed=src/proto");
+    let status = std::process::Command::new("rustfmt")
+        .args(["--edition", "2021"])
+        .arg("src/proto/circom_witnesscalc.proto.rs")
+        .arg("src/proto/circom_witnesscalc.proto.vm.rs")
+        .status()
+        .expect("Unable to run rustfmt on the generated protobuf code");
+    assert!(status.success(), "rustfmt failed on the generated protobuf code");
 }
 
 fn setup_android_environment() {
@@ -55,21 +52,18 @@ fn setup_android_environment() {
     let cc_target = format!("CC_{}", target);
     // println!("cargo:warning=Looking for target-specific compiler: {}", cc_target);
 
-    if let Ok(clang_path) = std::env::var(&cc_target) {
-        // println!("cargo:warning=Found target compiler: {}", clang_path);
-        std::env::set_var("CC", &clang_path);
-        std::env::set_var("CLANG_PATH", &clang_path);
+    if let Ok(cc_path) = std::env::var(&cc_target) {
+        // println!("cargo:warning=Found target compiler: {}", cc_path);
+        std::env::set_var("CC", &cc_path);
         return;
     }
 
     let cc_missing = std::env::var("CC").is_err();
-    let clang_path_missing = std::env::var("CLANG_PATH").is_err();
     let linker_missing = std::env::var(&linker_env).is_err();
 
-    if cc_missing || clang_path_missing || linker_missing {
+    if cc_missing || linker_missing {
         let mut missing_vars = Vec::new();
         if cc_missing { missing_vars.push("CC"); }
-        if clang_path_missing { missing_vars.push("CLANG_PATH"); }
         if linker_missing { missing_vars.push(&linker_env); }
 
         let missing = missing_vars.join(" and ");
@@ -82,7 +76,7 @@ fn setup_android_environment() {
         );
     }
 
-    // println!("cargo:warning=Using existing CC and CLANG_PATH environment variables");
+    // println!("cargo:warning=Using existing CC environment variable");
 }
 
 fn get_linker_env_var(target: &str) -> String {
