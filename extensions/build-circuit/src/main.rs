@@ -1208,8 +1208,12 @@ fn process_instruction<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                         ctx, create_component_bucket, cmp, call_stack));
             }
             if !create_component_bucket.has_inputs {
-                for i in sub_cmp_idx..sub_cmp_idx + create_component_bucket.number_of_cmp {
-                    let cmp = cmp.subcomponents[i].as_mut().unwrap();
+                // Only the defined positions hold a component: an array of
+                // components may be assigned partially, or with different
+                // templates at different positions.
+                for (i, _) in create_component_bucket.defined_positions.iter() {
+                    let cmp = cmp.subcomponents[sub_cmp_idx + *i]
+                        .as_mut().unwrap();
                     run_template(ctx, call_stack, cmp)
                 }
             }
