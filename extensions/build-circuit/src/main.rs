@@ -137,6 +137,42 @@ impl<T: FieldOps> Default for BranchVariableAssign<T> {
 enum BranchStore<T: FieldOps> {
     Signal { signal_idx: usize, node_idx: usize },
     Variable { var_idx: usize, value: Var<T> },
+    // An input signal of a subcomponent. signal_idx is the absolute index of
+    // the signal.
+    SubcmpSignal { subcomponent_idx: usize, signal_idx: usize, node_idx: usize },
+}
+
+// Join the values stored into the input signals of subcomponents by the two
+// sides of a branch on a signal-dependent condition. The component is run
+// when its last input is set, so an input has to be set on both sides.
+fn join_branch_subcmp_stores<T: FieldOps + 'static, NS: NodesStorage + 'static>(
+    nodes: &mut Nodes<T, NS>,
+    cond_node_idx: usize,
+    if_stores: &BTreeMap<(usize, usize), usize>,
+    else_stores: &BTreeMap<(usize, usize), usize>,
+    call_stack: &[String],
+) -> Vec<BranchStore<T>> {
+    let mut keys: BTreeSet<(usize, usize)> = if_stores.keys().copied().collect();
+    keys.extend(else_stores.keys().copied());
+    let mut result = Vec::new();
+    for key in keys {
+        let (subcomponent_idx, signal_idx) = key;
+        let (if_node, else_node) = match (if_stores.get(&key), else_stores.get(&key)) {
+            (Some(i), Some(e)) => (*i, *e),
+            _ => panic!(
+                "input signal #{} of subcomponent #{} is assigned on only one side of a branch on a signal-dependent condition: {}",
+                signal_idx, subcomponent_idx, call_stack.join(" -> ")),
+        };
+        let node_idx = if if_node == else_node {
+            if_node
+        } else {
+            nodes.push(Node::TresOp(
+                TresOperation::TernCond, cond_node_idx, if_node, else_node)).0
+        };
+        result.push(BranchStore::SubcmpSignal {
+            subcomponent_idx, signal_idx, node_idx });
+    }
+    result
 }
 
 
@@ -370,10 +406,30 @@ fn collect_branch_stores<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                             });
                         }
                     }
-                    _ => {
-                        panic!(
-                            "unsupported store destination in ternary branch: {}",
-                            store_bucket.dest_address_type.to_string());
+                    AddressType::SubcmpSignal { ref cmp_address, .. } => {
+                        let subcomponent_idx =
+                            calc_expression(ctx, cmp_address, cmp, call_stack)
+                                .must_const_usize(ctx.nodes, call_stack);
+                        let sub_cmp = cmp.subcomponents[subcomponent_idx]
+                            .as_ref()
+                            .unwrap_or_else(|| panic!(
+                                "subcomponent #{} is not created: {}",
+                                subcomponent_idx, call_stack.join(" -> ")));
+                        let dest_size = resolve_size_for_template(
+                            &store_bucket.context.size, sub_cmp.template_id);
+                        let node_idxs = operator_argument_instruction_n(
+                            ctx, &store_bucket.src, cmp, dest_size,
+                            call_stack);
+                        let base_idx = subcomponent_signal_idx(
+                            ctx, cmp, subcomponent_idx, &store_bucket.dest,
+                            call_stack);
+                        for (offset, node_idx) in node_idxs.into_iter().enumerate() {
+                            stores.push(BranchStore::SubcmpSignal {
+                                subcomponent_idx,
+                                signal_idx: base_idx + offset,
+                                node_idx,
+                            });
+                        }
                     }
                 }
             }
@@ -395,11 +451,20 @@ fn collect_branch_stores<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     stores
 }
 
+// The stores of one side of a branch: signal index -> node, variable index ->
+// value, (subcomponent index, signal index) -> node.
+type BranchStoreMaps<T> = (
+    BTreeMap<usize, usize>,
+    BTreeMap<usize, Var<T>>,
+    BTreeMap<(usize, usize), usize>,
+);
+
 fn stores_to_maps<T: FieldOps>(
     stores: Vec<BranchStore<T>>,
-) -> (BTreeMap<usize, usize>, BTreeMap<usize, Var<T>>) {
+) -> BranchStoreMaps<T> {
     let mut signal_map = BTreeMap::new();
     let mut var_map = BTreeMap::new();
+    let mut subcmp_map = BTreeMap::new();
     for store in stores {
         match store {
             BranchStore::Signal { signal_idx, node_idx } => {
@@ -408,9 +473,12 @@ fn stores_to_maps<T: FieldOps>(
             BranchStore::Variable { var_idx, value } => {
                 var_map.insert(var_idx, value);
             }
+            BranchStore::SubcmpSignal { subcomponent_idx, signal_idx, node_idx } => {
+                subcmp_map.insert((subcomponent_idx, signal_idx), node_idx);
+            }
         }
     }
-    (signal_map, var_map)
+    (signal_map, var_map, subcmp_map)
 }
 
 fn collect_branch_stores_from_branch<T: FieldOps + 'static, NS: NodesStorage + 'static>(
@@ -444,9 +512,11 @@ fn collect_branch_stores_from_branch<T: FieldOps + 'static, NS: NodesStorage + '
                 collect_branch_stores(
                     ctx, cmp, &branch_bucket.else_branch, call_stack)
             };
-            let (if_signals, if_vars) = stores_to_maps(if_stores);
-            let (else_signals, else_vars) = stores_to_maps(else_stores);
-            let mut result = Vec::new();
+            let (if_signals, if_vars, if_subcmps) = stores_to_maps(if_stores);
+            let (else_signals, else_vars, else_subcmps) = stores_to_maps(else_stores);
+            let mut result = join_branch_subcmp_stores(
+                ctx.nodes, cond_node_idx, &if_subcmps, &else_subcmps,
+                call_stack);
             let mut signal_keys: BTreeSet<usize> =
                 if_signals.keys().copied().collect();
             signal_keys.extend(else_signals.keys().copied());
@@ -1070,6 +1140,8 @@ fn process_instruction<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 
                     let mut signal_assigns: BTreeMap<usize, BranchSignalAssign> = BTreeMap::new();
                     let mut var_assigns: BTreeMap<usize, BranchVariableAssign<T>> = BTreeMap::new();
+                    let mut if_subcmps: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+                    let mut else_subcmps: BTreeMap<(usize, usize), usize> = BTreeMap::new();
 
                     for store in if_stores {
                         match store {
@@ -1082,6 +1154,9 @@ fn process_instruction<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                                 var_assigns.entry(var_idx)
                                     .or_default()
                                     .if_value = Some(value);
+                            }
+                            BranchStore::SubcmpSignal { subcomponent_idx, signal_idx, node_idx } => {
+                                if_subcmps.insert((subcomponent_idx, signal_idx), node_idx);
                             }
                         }
                     }
@@ -1096,6 +1171,9 @@ fn process_instruction<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                                 var_assigns.entry(var_idx)
                                     .or_default()
                                     .else_value = Some(value);
+                            }
+                            BranchStore::SubcmpSignal { subcomponent_idx, signal_idx, node_idx } => {
+                                else_subcmps.insert((subcomponent_idx, signal_idx), node_idx);
                             }
                         }
                     }
@@ -1139,6 +1217,20 @@ fn process_instruction<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                             Var::Node(node_idx)
                         };
                         cmp.vars[var_idx] = Some(new_var);
+                    }
+
+                    // The inputs of subcomponents are set after the signals
+                    // and the variables: setting the last input of a
+                    // component runs it.
+                    let subcmp_stores: Vec<BranchStore<T>> = join_branch_subcmp_stores(
+                        ctx.nodes, cond_node_idx, &if_subcmps, &else_subcmps,
+                        call_stack);
+                    for store in subcmp_stores {
+                        if let BranchStore::SubcmpSignal { subcomponent_idx, signal_idx, node_idx } = store {
+                            set_subcomponent_input(
+                                ctx, cmp, subcomponent_idx, signal_idx,
+                                node_idx, call_stack);
+                        }
                     }
                 }
                 Err(e) => {
@@ -2901,6 +2993,53 @@ struct SignalDestination<'a> {
     subcomponent_idx: usize,
     input_information: &'a InputInformation,
     dest: &'a LocationRule,
+}
+
+// The absolute index of the first signal a store to an input of a
+// subcomponent writes to.
+fn subcomponent_signal_idx<T, NS>(
+    ctx: &mut BuildCircuitContext<T, NS>, cmp: &mut ComponentInstance<T>,
+    subcomponent_idx: usize, dest: &LocationRule,
+    call_stack: &Vec<String>) -> usize
+where
+    T: FieldOps + 'static,
+    NS: NodesStorage + 'static {
+
+    let signal_idx = match dest {
+        LocationRule::Indexed { location, .. } => {
+            calc_expression(ctx, location, cmp, call_stack)
+                .must_const_usize(ctx.nodes, call_stack)
+        }
+        LocationRule::Mapped { signal_code, indexes } => {
+            calc_mapped_signal_idx(
+                ctx, cmp, subcomponent_idx, *signal_code, indexes, call_stack).0
+        }
+    };
+    cmp.subcomponents[subcomponent_idx].as_ref().unwrap().signal_offset
+        + signal_idx
+}
+
+// Set one input signal of a subcomponent and run the component when it was
+// its last input.
+fn set_subcomponent_input<T, NS>(
+    ctx: &mut BuildCircuitContext<T, NS>, cmp: &mut ComponentInstance<T>,
+    subcomponent_idx: usize, signal_idx: usize, node_idx: usize,
+    call_stack: &[String])
+where
+    T: FieldOps + 'static,
+    NS: NodesStorage + 'static {
+
+    let sub_cmp = cmp.subcomponents[subcomponent_idx].as_mut().unwrap();
+    if ctx.signal_node_idx[signal_idx] != usize::MAX {
+        panic!(
+            "input signal #{} of subcomponent #{} is already set before a branch on a signal-dependent condition: {}",
+            signal_idx, subcomponent_idx, call_stack.join(" -> "));
+    }
+    ctx.associate_signal_to_node(signal_idx, node_idx);
+    sub_cmp.number_of_inputs -= 1;
+    if sub_cmp.number_of_inputs == 0 {
+        run_template(ctx, call_stack, sub_cmp)
+    }
 }
 
 fn store_subcomponent_signals<T, NS>(
