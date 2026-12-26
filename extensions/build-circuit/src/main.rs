@@ -1339,6 +1339,71 @@ where
         ctx, &src_node_idxs, call_stack, cmp, &dest);
 }
 
+fn store_function_return_results_into_signal<T, NS>(
+    ctx: &mut BuildCircuitContext<T, NS>,
+    final_data: &FinalData,
+    src_vars: &[Option<Var<T>>],
+    ret: &FnReturn<T>,
+    call_stack: &Vec<String>,
+    cmp: &mut ComponentInstance<T>)
+where
+    T: FieldOps + 'static,
+    NS: NodesStorage + 'static {
+
+    assert!(matches!(final_data.dest_address_type, AddressType::Signal));
+
+    let location = match &final_data.dest {
+        LocationRule::Indexed { location, template_header } => {
+            if template_header.is_some() {
+                panic!("not implemented: template_header expected to be None");
+            }
+            location
+        }
+        LocationRule::Mapped { .. } => {
+            panic!(
+                "not implemented: store destination support only Indexed type: {}",
+                final_data.dest.to_string());
+        }
+    };
+
+    let signal_idx = calc_expression(ctx, location, cmp, call_stack)
+        .must_const_usize(ctx.nodes, call_stack);
+    let signal_idx = cmp.signal_offset + signal_idx;
+    let dest_size = resolve_size_for_template(
+        &final_data.context.size, cmp.template_id);
+
+    let mut node_of = |v: &Var<T>| -> usize {
+        match v {
+            Var::Node(node_idx) => *node_idx,
+            Var::Value(v) => ctx.nodes.const_node_idx_from_value(*v),
+        }
+    };
+
+    let mut src_node_idxs: Vec<usize> = Vec::with_capacity(dest_size);
+    match ret {
+        FnReturn::FnVar { idx, ln } => {
+            assert_eq!(
+                dest_size, *ln,
+                "function returned {} values but destination expects {}",
+                ln, dest_size);
+            for i in 0..dest_size {
+                match &src_vars[idx + i] {
+                    Some(v) => src_node_idxs.push(node_of(v)),
+                    None => panic!("return value is not set {} / {}", idx, i),
+                }
+            }
+        }
+        FnReturn::Value(v) => {
+            assert_eq!(dest_size, 1);
+            src_node_idxs.push(node_of(v));
+        }
+    }
+
+    for (i, node_idx) in src_node_idxs.iter().enumerate() {
+        ctx.associate_signal_to_node(signal_idx + i, *node_idx);
+    }
+}
+
 fn store_function_return_results<T, NS> (
     ctx: &mut BuildCircuitContext<T, NS>, final_data: &FinalData,
     src_vars: &[Option<Var<T>>], ret: &FnReturn<T>,
@@ -1348,7 +1413,10 @@ where
     NS: NodesStorage + 'static {
 
     match &final_data.dest_address_type {
-        AddressType::Signal => todo!("Signal"),
+        AddressType::Signal => {
+            store_function_return_results_into_signal(
+                ctx, final_data, src_vars, ret, call_stack, cmp);
+        }
         AddressType::Variable => {
             let dest_size = resolve_size_for_template(
                 &final_data.context.size, cmp.template_id);
