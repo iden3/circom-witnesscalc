@@ -973,6 +973,63 @@ pub fn optimize<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     tree_shake(nodes, outputs);
 }
 
+/// Checks everything `evaluate` indexes with: a graph loaded from a file is
+/// not trusted, and `evaluate` panics on a reference that is out of range.
+/// The operands of a node must be nodes before it, a constant and an input
+/// must exist, and the outputs must be nodes of the graph.
+pub fn check_references<NS: NodesStorage>(
+    nodes: &NS, inputs_len: usize, constants_len: usize,
+    outputs: &[usize]) -> Result<(), String> {
+
+    let bad_operand = |i: usize, a: usize| format!(
+        "node {} refers to node {} that is not before it", i, a);
+
+    for i in 0..nodes.len() {
+        match nodes.get(i) {
+            None | Some(Node::Unknown) => {
+                return Err(format!("node {} is unknown", i));
+            }
+            Some(Node::Constant(c)) => {
+                if c >= constants_len {
+                    return Err(format!(
+                        "node {} refers to constant {}, the graph has {}",
+                        i, c, constants_len));
+                }
+            }
+            Some(Node::Input(n)) => {
+                if n >= inputs_len {
+                    return Err(format!(
+                        "node {} refers to input signal {}, the circuit has {}",
+                        i, n, inputs_len));
+                }
+            }
+            Some(Node::UnoOp(_, a)) => {
+                if a >= i {
+                    return Err(bad_operand(i, a));
+                }
+            }
+            Some(Node::Op(_, a, b)) => {
+                if let Some(&x) = [a, b].iter().find(|x| **x >= i) {
+                    return Err(bad_operand(i, x));
+                }
+            }
+            Some(Node::TresOp(_, a, b, c)) => {
+                if let Some(&x) = [a, b, c].iter().find(|x| **x >= i) {
+                    return Err(bad_operand(i, x));
+                }
+            }
+        }
+    }
+
+    if let Some(o) = outputs.iter().find(|o| **o >= nodes.len()) {
+        return Err(format!(
+            "witness signal refers to node {}, the graph has {}",
+            o, nodes.len()));
+    }
+
+    Ok(())
+}
+
 pub fn evaluate<T: FieldOps, F: FieldOperations<Type = T>, NS: NodesStorage>(
     ff: F, nodes: &NS, inputs: &[T], outputs: &[usize],
     constants: &[T]) -> Vec<T>

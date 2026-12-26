@@ -19,7 +19,7 @@ use std::slice::from_raw_parts;
 use anyhow::anyhow;
 use ruint::aliases::U256;
 use ruint::ParseError;
-use crate::graph::{evaluate, Nodes, NodesInterface, NodesStorage, VecNodes};
+use crate::graph::{check_references, evaluate, Nodes, NodesInterface, NodesStorage, VecNodes};
 use wtns_file::FieldElement;
 use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
@@ -27,9 +27,9 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::field::{bls12381_prime, bn254_prime, Field, FieldOperations, FieldOps, U254, U255, U64};
 use crate::storage::proto_deserializer::{deserialize_witnesscalc_graph_from_bytes, InputInfo};
 use crate::storage::{deserialize_witnesscalc_vm2_body, read_witnesscalc_vm2_header, WITNESSCALC_CVM_MAGIC, WITNESSCALC_GRAPH_MAGIC_002, WITNESSCALC_GRAPH_MAGIC_001};
-use crate::vm2::{execute, Circuit, Component};
+use crate::vm2::{execute, Circuit, RuntimeError};
 use crate::vm2::InputInfoSliceExt;
-use crate::vm2_setup::{build_component_tree, init_signals};
+use crate::vm2_setup::{build_component_tree, init_signals, init_signals_with, validate_types};
 
 pub type InputSignalsInfo = HashMap<String, (usize, usize)>;
 
@@ -232,6 +232,9 @@ fn calc_witness_typed<T: FieldOps, NS: NodesStorage>(
         }
     };
 
+    check_references(
+        &nodes.nodes, inputs.len(), nodes.constants.len(), signals)?;
+
     let result = evaluate(
         &nodes.ff, &nodes.nodes, &inputs, signals, &nodes.constants);
 
@@ -249,28 +252,33 @@ fn init_inputs_from_inputs_mapping<T: FieldOps>(
             inputs_len = idx;
         }
     }
-    let mut inputs = vec![T::zero(); inputs_len];
-    inputs[0] = T::one();
-    let mut inputs_filled = 1;
+    // The offsets and the lengths are read from the graph file and are not
+    // trusted: check that the values fill the inputs before the inputs are
+    // allocated.
+    let mut inputs_filled: usize = 1;
     for (key, value) in input_list {
         match inputs_info.get(key) {
             None => {
                 return Err(anyhow!("Invalid input signal name for the circuit: {}", key).into());
             }
-            Some(&(offset, len)) => {
+            Some(&(_, len)) => {
                 if len != value.len() {
                     return Err(anyhow!("Invalid input signal {} length: {}", key, len).into());
                 }
-                for (i, v) in value.iter().enumerate() {
-                    inputs[offset + i] = *v;
-                    inputs_filled += 1;
-                }
+                inputs_filled += len;
             }
         }
     };
 
     if inputs_filled != inputs_len {
         return Err(anyhow!("Invalid input signal count: {}, expected {}", inputs_filled, inputs_len).into());
+    }
+
+    let mut inputs = vec![T::zero(); inputs_len];
+    inputs[0] = T::one();
+    for (key, value) in input_list {
+        let (offset, _) = inputs_info[key];
+        inputs[offset..offset + value.len()].copy_from_slice(value);
     }
 
     Ok(inputs)
@@ -284,21 +292,31 @@ fn init_inputs_from_v2<T: FieldOps>(
 ) -> Result<Vec<T>, Box<dyn std::error::Error>> {
     let inputs_size = input_info.get_total_size(types)?;
     let min_offset = input_info.min_offset().unwrap_or(0);
-    let signals_num = min_offset + inputs_size;
-    let mut component = Component::new(0, 0, vec![], inputs_size, signals_num);
-    let inputs_cursor = Cursor::new(inputs_json.as_bytes());
-    init_signals(inputs_cursor, ff, types, input_info, &mut component)?;
-    let mut component_signals = Vec::with_capacity(signals_num);
-    component.write_all_signals(&mut component_signals);
+    let inputs_len = inputs_size.checked_add(1)
+        .ok_or(RuntimeError::OperationOverflows)?;
 
-    let mut inputs = Vec::with_capacity(inputs_size + 1);
-    inputs.push(T::one());
-    inputs.extend(
-        component_signals.iter()
-            .skip(min_offset)
-            .take(inputs_size)
-            .map(|x| x.expect(
-                "[assertion] init_signals should not allow None input signals")));
+    // Input 0 is the constant one, the input signals follow it in the order
+    // of their offsets. The sizes and the offsets are read from the graph
+    // file and are not trusted: the inputs are allocated when the first
+    // value is set, and init_signals_with sets nothing unless the JSON has a
+    // value for every input signal.
+    let mut inputs: Vec<T> = Vec::new();
+    let inputs_cursor = Cursor::new(inputs_json.as_bytes());
+    init_signals_with(
+        inputs_cursor, ff, types, input_info,
+        |signal_idx, value| {
+            if inputs.is_empty() {
+                inputs.resize(inputs_len, T::zero());
+            }
+            // init_signals_with checked the index.
+            inputs[signal_idx - min_offset + 1] = value;
+            Ok(())
+        })?;
+    if inputs.is_empty() {
+        // A circuit without input signals.
+        inputs.push(T::zero());
+    }
+    inputs[0] = T::one();
 
     Ok(inputs)
 }
@@ -504,8 +522,10 @@ pub fn calculate_witness_vm2<T: FieldOps>(
     circuit: &Circuit<T>, inputs_json: impl std::io::Read,
     mut w: impl std::io::Write) -> Result<(), Box<dyn std::error::Error>> {
 
+    validate_types(&circuit.types, &circuit.templates)?;
+
     let mut component_tree = build_component_tree(
-        circuit.main_template_id, &circuit.templates);
+        circuit.main_template_id, &circuit.templates)?;
 
     init_signals(
         inputs_json, &circuit.field, &circuit.types, &circuit.input_infos,
@@ -519,7 +539,7 @@ pub fn calculate_witness_vm2<T: FieldOps>(
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
     println!("VM2 executed in {:?}", start.elapsed());
 
-    let witness_signals = witness_signals(&component_tree, &circuit.witness);
+    let witness_signals = witness_signals(&component_tree, &circuit.witness)?;
     let wtns_data = witness(witness_signals, circuit.field.prime)?;
 
     w.write_all(&wtns_data)?;
@@ -530,7 +550,7 @@ pub fn calculate_witness_vm2<T: FieldOps>(
 
 fn witness_signals<T: FieldOps>(
     component_tree: &vm2::Component<T>,
-    witness_signals: &[usize]) -> Vec<T> {
+    witness_signals: &[usize]) -> Result<Vec<T>, Box<dyn std::error::Error>> {
 
     let start = std::time::Instant::now();
     let signals_num = component_tree.total_signals_len() + 1;
@@ -540,14 +560,18 @@ fn witness_signals<T: FieldOps>(
 
     let mut witness: Vec<T> = Vec::with_capacity(witness_signals.len());
     for idx in witness_signals {
-        witness.push(signals[*idx].unwrap_or_else(T::zero));
+        let signal = signals.get(*idx)
+            .ok_or_else(|| format!(
+                "witness index {} outside signal range {}",
+                idx, signals.len()))?;
+        witness.push(signal.unwrap_or_else(T::zero));
     }
 
     println!(
         "Witness signals gathered in {:?}. Total signals: {}, witness signals: {}.",
         start.elapsed(), signals_num, witness.len());
 
-    witness
+    Ok(witness)
 }
 fn witness<T: FieldOps>(
     witness_signals: Vec<T>,
@@ -590,9 +614,48 @@ mod tests {
     use ruint::uint;
     use crate::proto::InputNode;
     use crate::field::{Field, FieldOperations, U254, U255, bn254_prime, bls12381_prime};
-    use crate::graph::{Node, Nodes, NodesInterface, Operation, VecNodes};
+    use crate::field::{FieldOps, U64};
+    use crate::graph::{Node, Nodes, NodesInterface, Operation, TresOperation, UnoOperation, VecNodes};
     use crate::storage::serialize_witnesscalc_graph;
     use crate::vm2;
+    use crate::vm2::{Circuit, Function, OpCode, Template};
+
+    fn minimal_vm2_circuit(code: Vec<u8>, witness: Vec<usize>) -> Circuit<U254> {
+        Circuit {
+            main_template_id: 0,
+            templates: vec![Template {
+                name: "Main".to_string(),
+                code,
+                signals_num: 1,
+                number_of_inputs: 0,
+                components: vec![],
+                inputs: vec![],
+                outputs: vec![],
+                ff_variable_names: vec![],
+                i64_variable_names: vec![],
+            }],
+            functions: vec![],
+            function_registry: HashMap::new(),
+            field: Field::new(bn254_prime),
+            witness,
+            signals_num: 1,
+            input_infos: vec![],
+            types: vec![],
+        }
+    }
+
+    fn push_i64(code: &mut Vec<u8>, value: i64) {
+        code.push(OpCode::PushI64 as u8);
+        code.extend(value.to_le_bytes());
+    }
+
+    fn calc_vm2_err(circuit: &Circuit<U254>) -> String {
+        let mut artifact = Vec::new();
+        crate::storage::serialize_witnesscalc_vm2(&mut artifact, circuit).unwrap();
+        super::calc_witness("{}", &artifact)
+            .unwrap_err()
+            .to_string()
+    }
 
     #[test]
     fn test_ok() {
@@ -617,6 +680,249 @@ mod tests {
         for (key, value) in &inputs {
             assert_eq!(want.get(key), Some(value), "Mismatch at key: {}", key);
         }
+    }
+
+    #[test]
+    fn calc_witness_rejects_out_of_range_main_template() {
+        // A well-formed-but-malicious artifact: it decodes cleanly, yet its
+        // main_template_id points past the (empty) templates table. calc_witness
+        // must return an error instead of panicking inside the interpreter.
+        let ff = Field::new(bn254_prime);
+        let circuit = crate::vm2::Circuit {
+            main_template_id: 0,
+            templates: vec![],
+            functions: vec![],
+            function_registry: HashMap::new(),
+            field: ff,
+            witness: vec![],
+            signals_num: 0,
+            input_infos: vec![],
+            types: vec![],
+        };
+        let mut artifact = Vec::new();
+        crate::storage::serialize_witnesscalc_vm2(&mut artifact, &circuit).unwrap();
+
+        let err = super::calc_witness("{}", &artifact).unwrap_err();
+        assert!(err.to_string().contains("Invalid template ID"),
+            "expected the template-id guard to reject it, got: {err}");
+    }
+
+    #[test]
+    fn calc_witness_rejects_cyclic_bus_type() {
+        // The artifact decodes cleanly, but its bus type contains a field of its
+        // own type. Sizing a signal of that type would recurse forever, so
+        // calc_witness must reject it instead of overflowing the stack.
+        let ff = Field::new(bn254_prime);
+        let circuit = crate::vm2::Circuit {
+            main_template_id: 0,
+            templates: vec![crate::vm2::Template {
+                name: "Main".to_string(),
+                code: vec![],
+                signals_num: 1,
+                number_of_inputs: 0,
+                components: vec![],
+                inputs: vec![],
+                outputs: vec![],
+                ff_variable_names: vec![],
+                i64_variable_names: vec![],
+            }],
+            functions: vec![],
+            function_registry: HashMap::new(),
+            field: ff,
+            witness: vec![],
+            signals_num: 1,
+            input_infos: vec![],
+            types: vec![crate::vm2::Type {
+                name: "b".to_string(),
+                fields: vec![crate::vm2::TypeField {
+                    name: "f".to_string(),
+                    kind: crate::vm2::TypeFieldKind::Bus(0),
+                    offset: 0,
+                    base_type_size: 1,
+                    dims: vec![],
+                }],
+            }],
+        };
+        let mut artifact = Vec::new();
+        crate::storage::serialize_witnesscalc_vm2(&mut artifact, &circuit).unwrap();
+
+        let err = super::calc_witness("{}", &artifact).unwrap_err();
+        assert!(err.to_string().contains("cycle"),
+            "expected the bus-type cycle guard to reject it, got: {err}");
+    }
+
+    #[test]
+    fn calc_witness_rejects_dangling_nested_bus_type() {
+        let mut circuit = minimal_vm2_circuit(vec![], vec![]);
+        circuit.templates[0].outputs = vec![crate::vm2::Signal::Bus(0, vec![])];
+        circuit.types = vec![crate::vm2::Type {
+            name: "outer".to_string(),
+            fields: vec![crate::vm2::TypeField {
+                name: "inner".to_string(),
+                kind: crate::vm2::TypeFieldKind::Bus(7),
+                offset: 0,
+                base_type_size: 1,
+                dims: vec![],
+            }],
+        }];
+
+        let err = calc_vm2_err(&circuit);
+        assert!(err.contains("Invalid type ID: 7"),
+            "expected the nested bus-type guard to reject it, got: {err}");
+    }
+
+    #[test]
+    fn calc_witness_rejects_truncated_vm2_immediate() {
+        let circuit = minimal_vm2_circuit(vec![OpCode::PushI64 as u8], vec![]);
+        let err = calc_vm2_err(&circuit);
+        assert!(err.contains("Code range is out of bounds"),
+            "expected truncated immediate to be rejected, got: {err}");
+    }
+
+    #[test]
+    fn calc_witness_rejects_vm2_jump_target_out_of_range() {
+        let mut code = vec![OpCode::Jump as u8];
+        code.extend(100_i32.to_le_bytes());
+        let circuit = minimal_vm2_circuit(code, vec![]);
+        let err = calc_vm2_err(&circuit);
+        assert!(err.contains("Code index is out of bounds"),
+            "expected out-of-range jump target to be rejected, got: {err}");
+    }
+
+    #[test]
+    fn calc_witness_rejects_vm2_component_index_out_of_range() {
+        let mut code = Vec::new();
+        push_i64(&mut code, 7);
+        push_i64(&mut code, 0);
+        code.push(OpCode::LoadCmpSignal as u8);
+
+        let circuit = minimal_vm2_circuit(code, vec![]);
+        let err = calc_vm2_err(&circuit);
+        assert!(err.contains("Component index 7 is out of bounds"),
+            "expected component-index guard to reject it, got: {err}");
+    }
+
+    #[test]
+    fn calc_witness_rejects_vm2_stack_underflow() {
+        let circuit = minimal_vm2_circuit(vec![OpCode::LoadSignal as u8], vec![]);
+        let err = calc_vm2_err(&circuit);
+        assert!(err.contains("Stack is empty"),
+            "expected stack underflow to be rejected, got: {err}");
+    }
+
+    #[test]
+    fn calc_witness_rejects_vm2_memory_load_out_of_range() {
+        let mut code = Vec::new();
+        push_i64(&mut code, 0);
+        code.push(OpCode::FfLoad as u8);
+
+        let circuit = minimal_vm2_circuit(code, vec![]);
+        let err = calc_vm2_err(&circuit);
+        assert!(err.contains("Memory address is out of bounds"),
+            "expected memory bounds guard to reject it, got: {err}");
+    }
+
+    #[test]
+    fn calc_witness_rejects_vm2_mreturn_memory_out_of_range() {
+        let mut function_code = Vec::new();
+        push_i64(&mut function_code, 0);
+        push_i64(&mut function_code, 0);
+        push_i64(&mut function_code, 1);
+        function_code.push(OpCode::FfMReturn as u8);
+
+        let mut code = vec![OpCode::FfMCall as u8];
+        code.extend(0_u32.to_le_bytes());
+        code.push(0);
+
+        let mut circuit = minimal_vm2_circuit(code, vec![]);
+        circuit.functions.push(Function {
+            name: "return_memory".to_string(),
+            code: function_code,
+            ff_variable_names: vec![],
+            i64_variable_names: vec![],
+        });
+
+        let err = calc_vm2_err(&circuit);
+        assert!(err.contains("Memory address is out of bounds"),
+            "expected FfMReturn memory guard to reject it, got: {err}");
+    }
+
+    #[test]
+    fn calc_witness_rejects_vm2_witness_index_out_of_range() {
+        let circuit = minimal_vm2_circuit(vec![], vec![3]);
+        let err = calc_vm2_err(&circuit);
+        assert!(err.contains("witness index"));
+        assert!(err.contains("outside signal range"));
+    }
+
+    // The VM2 checks do not depend on the field: an artifact over the
+    // BLS12-381 scalar field is rejected the same way as one over bn128.
+    #[test]
+    fn calc_witness_rejects_malformed_vm2_bls12381() {
+        fn bls12381_circuit(circuit: Circuit<U254>) -> Circuit<U255> {
+            Circuit {
+                main_template_id: circuit.main_template_id,
+                templates: circuit.templates,
+                functions: circuit.functions,
+                function_registry: circuit.function_registry,
+                field: Field::new(bls12381_prime),
+                witness: circuit.witness,
+                signals_num: circuit.signals_num,
+                input_infos: circuit.input_infos,
+                types: circuit.types,
+            }
+        }
+
+        fn calc(circuit: Circuit<U254>) -> Result<Vec<u8>, String> {
+            let mut artifact = Vec::new();
+            crate::storage::serialize_witnesscalc_vm2(
+                &mut artifact, &bls12381_circuit(circuit)).unwrap();
+            super::calc_witness("{}", &artifact).map_err(|e| e.to_string())
+        }
+
+        let wtns = calc(minimal_vm2_circuit(vec![], vec![0])).unwrap();
+        let wtns = wtns_file::WtnsFile::<32>::read(wtns.as_slice()).unwrap();
+        assert_eq!(
+            bls12381_prime.to_le_bytes_vec().as_slice(),
+            wtns.header.prime.as_bytes());
+        assert_eq!(1, wtns.witness.0.len());
+
+        let err = calc(minimal_vm2_circuit(vec![], vec![3])).unwrap_err();
+        assert!(err.contains("witness index 3 outside signal range"), "{err}");
+
+        let err = calc(minimal_vm2_circuit(
+            vec![OpCode::LoadSignal as u8], vec![])).unwrap_err();
+        assert!(err.contains("Stack is empty"), "{err}");
+
+        let err = calc(minimal_vm2_circuit(
+            vec![OpCode::PushI64 as u8], vec![])).unwrap_err();
+        assert!(err.contains("Code range is out of bounds"), "{err}");
+
+        let mut code = Vec::new();
+        push_i64(&mut code, 0);
+        code.push(OpCode::FfLoad as u8);
+        let err = calc(minimal_vm2_circuit(code, vec![])).unwrap_err();
+        assert!(err.contains("Memory address is out of bounds"), "{err}");
+
+        let mut circuit = minimal_vm2_circuit(vec![], vec![]);
+        circuit.templates[0].outputs = vec![crate::vm2::Signal::Bus(0, vec![])];
+        circuit.types = vec![crate::vm2::Type {
+            name: "b".to_string(),
+            fields: vec![crate::vm2::TypeField {
+                name: "f".to_string(),
+                kind: crate::vm2::TypeFieldKind::Bus(0),
+                offset: 0,
+                base_type_size: 1,
+                dims: vec![],
+            }],
+        }];
+        let err = calc(circuit).unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+
+        let mut circuit = minimal_vm2_circuit(vec![], vec![]);
+        circuit.templates.clear();
+        let err = calc(circuit).unwrap_err();
+        assert!(err.contains("Invalid template ID"), "{err}");
     }
 
     #[test]
@@ -723,6 +1029,119 @@ mod tests {
 
         let err = super::calc_witness("{}", &wcd).unwrap_err();
         assert_eq!("unsupported prime notacurve: 129 bits", err.to_string());
+    }
+
+    // A graph with one input signal and the witness [1, a, a * a], stored
+    // as a .wcd file.
+    fn graph_wcd<T: FieldOps + 'static>(
+        prime: T, prime_str: &str, tweak: impl FnOnce(&mut Nodes<T, VecNodes>),
+        witness_signals: &[usize]) -> Vec<u8> {
+
+        let mut nodes = Nodes::new(prime, prime_str, VecNodes::new());
+        nodes.push_noopt(Node::Input(0));
+        nodes.push_noopt(Node::Input(1));
+        nodes.push_noopt(Node::Op(Operation::Mul, 1, 1));
+        tweak(&mut nodes);
+        let input_infos = vec![
+            vm2::InputInfo {
+                name: "a".to_string(),
+                offset: 1,
+                lengths: vec![],
+                type_id: None,
+            },
+        ];
+        let mut wcd = Vec::new();
+        serialize_witnesscalc_graph(
+            &mut wcd, &nodes, witness_signals, &input_infos, &[]).unwrap();
+        wcd
+    }
+
+    fn graph_err<T: FieldOps + 'static>(
+        prime: T, prime_str: &str, tweak: impl FnOnce(&mut Nodes<T, VecNodes>),
+        witness_signals: &[usize]) -> String {
+
+        let wcd = graph_wcd(prime, prime_str, tweak, witness_signals);
+        super::calc_witness(r#"{"a": 3}"#, &wcd).unwrap_err().to_string()
+    }
+
+    // A graph is evaluated by index: the references of a loaded graph are
+    // checked first, for every field type.
+    #[test]
+    fn test_calc_witness_graph_bad_references() {
+        fn check<T: FieldOps + 'static>(prime: T, prime_str: &str) {
+            let wcd = graph_wcd(prime, prime_str, |_| {}, &[0, 1, 2]);
+            super::calc_witness(r#"{"a": 3}"#, &wcd).unwrap();
+
+            // A node may only use the nodes before it.
+            assert_eq!(
+                "node 3 refers to node 3 that is not before it",
+                graph_err(prime, prime_str, |nodes| {
+                    nodes.push_noopt(Node::UnoOp(UnoOperation::Neg, 3));
+                }, &[0, 1, 2]));
+            assert_eq!(
+                "node 3 refers to node 7 that is not before it",
+                graph_err(prime, prime_str, |nodes| {
+                    nodes.push_noopt(Node::Op(Operation::Add, 1, 7));
+                }, &[0, 1, 2]));
+            assert_eq!(
+                "node 3 refers to node 4 that is not before it",
+                graph_err(prime, prime_str, |nodes| {
+                    nodes.push_noopt(
+                        Node::TresOp(TresOperation::TernCond, 0, 1, 4));
+                }, &[0, 1, 2]));
+            // The circuit has two input signals: the constant one and a.
+            assert_eq!(
+                "node 3 refers to input signal 2, the circuit has 2",
+                graph_err(prime, prime_str, |nodes| {
+                    nodes.push_noopt(Node::Input(2));
+                }, &[0, 1, 2]));
+            assert_eq!(
+                "witness signal refers to node 3, the graph has 3",
+                graph_err(prime, prime_str, |_| {}, &[0, 1, 3]));
+        }
+
+        check(bn254_prime, "bn128");
+        check(bls12381_prime, "bls12381");
+        check(
+            <U64 as FieldOps>::from_str("18446744069414584321").unwrap(),
+            "goldilocks");
+    }
+
+    // Any prefix of a graph file and any single damaged byte of it is either
+    // an error or another loadable graph, never a panic.
+    #[test]
+    fn test_calc_witness_graph_damaged() {
+        fn check<T: FieldOps + 'static>(prime: T, prime_str: &str) {
+            let wcd = graph_wcd(prime, prime_str, |nodes| {
+                let c = (&nodes.ff).parse_str("-1").unwrap();
+                let c = nodes.const_node_idx_from_value(c);
+                nodes.push_noopt(Node::Op(Operation::Div, 2, c));
+                nodes.push_noopt(Node::UnoOp(UnoOperation::Neg, 4));
+                nodes.push_noopt(
+                    Node::TresOp(TresOperation::TernCond, 1, 4, 5));
+            }, &[0, 1, 6]);
+            super::calc_witness(r#"{"a": 3}"#, &wcd).unwrap();
+
+            for len in 0..wcd.len() {
+                assert!(
+                    super::calc_witness(r#"{"a": 3}"#, &wcd[..len]).is_err(),
+                    "{}: a file cut to {} bytes was loaded", prime_str, len);
+            }
+
+            for i in 0..wcd.len() {
+                for x in [0x01, 0x80, 0xff] {
+                    let mut wcd = wcd.clone();
+                    wcd[i] ^= x;
+                    let _ = super::calc_witness(r#"{"a": 3}"#, &wcd);
+                }
+            }
+        }
+
+        check(bn254_prime, "bn128");
+        check(bls12381_prime, "bls12381");
+        check(
+            <U64 as FieldOps>::from_str("18446744069414584321").unwrap(),
+            "goldilocks");
     }
 
     #[test]
