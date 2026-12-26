@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 
 RED='\033[0;31m'
+GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
@@ -74,4 +75,59 @@ function circuit_is_enabled() {
 	fi
 
 	return 0
+}
+
+# Return 0 if the circuit file passed as $1 is explicitly excluded for the tag
+# $2, that is, its `//\s*witnesscalc:enabled <tags>` line carries `!tag`.
+# Unlike circuit_is_enabled, inclusion tags are ignored. This is for tags that
+# are independent of the vm type, such as the prime field: a circuit that is
+# enabled only for `vm2` still runs with every prime, unless it is excluded
+# from one.
+# Examples.
+#  //witnesscalc:enabled !bls12381         -> excluded for bls12381
+#  //witnesscalc:enabled !graph !bls12381  -> excluded for bls12381
+#  //witnesscalc:enabled vm2               -> not excluded for bls12381
+function circuit_is_excluded() {
+	local file="$1"
+	local tag="$2"
+
+	local directive
+	directive=$(grep -m1 '^\s*//\s*witnesscalc:enabled' "$file" | tr -d '\r' || true)
+
+	if [ -z "$directive" ]; then
+		return 1
+	fi
+
+	local tags="${directive#*witnesscalc:enabled}"
+
+	local t
+	for t in $tags; do
+		if [ "$t" = "!${tag}" ]; then
+			return 0
+		fi
+	done
+
+	return 1
+}
+
+# Download the ptau file from <url> to <path> unless a ptau file is there.
+# A file at <path> that is not a ptau file (a saved error page, an interrupted
+# download) is replaced if <replace_invalid> is 1 and is an error otherwise.
+ensure_ptau_file() {
+	local url="$1" path="$2" replace_invalid="$3"
+
+	if [ -f "$path" ]; then
+		if [ "$(head -c 4 "$path")" = "ptau" ]; then
+			return 0
+		fi
+		if [ "$replace_invalid" -ne 1 ]; then
+			echo -e "${RED}${path} is not a ptau file${NC}" >&2
+			return 1
+		fi
+		echo "$path is not a ptau file, downloading it again"
+	fi
+
+	echo "Downloading $url to $path"
+	# --fail: an error page must not be saved as the ptau file
+	curl -L --fail "$url" -o "${path}.part" && mv "${path}.part" "$path"
 }

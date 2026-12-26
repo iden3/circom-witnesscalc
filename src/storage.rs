@@ -6,9 +6,8 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use num_bigint::BigUint;
 use prost::Message;
 use ruint::aliases::U256;
-use crate::field::{FieldOps, U254, Field};
-use crate::graph::{Nodes, NodesInterface, NodesStorage, Operation, TresOperation, UnoOperation, VecNodes};
-use crate::InputSignalsInfo;
+use crate::field::{FieldOps, Field};
+use crate::graph::{Nodes, NodesStorage, Operation, TresOperation, UnoOperation};
 use crate::proto::SignalDescription;
 use crate::proto::vm::{IoDef, IoDefs};
 use crate::vm::{Function, Template};
@@ -129,7 +128,8 @@ fn read_string_vec<R: Read>(r: &mut R) -> std::io::Result<Vec<String>> {
 
 pub mod proto_deserializer;
 
-pub(crate) const WITNESSCALC_GRAPH_MAGIC: &[u8] = b"wtns.graph.001";
+pub(crate) const WITNESSCALC_GRAPH_MAGIC_001: &[u8] = b"wtns.graph.001";
+pub(crate) const WITNESSCALC_GRAPH_MAGIC_002: &[u8] = b"wtns.graph.002";
 const WITNESSCALC_VM_MAGIC: &[u8] = b"wtns.vm.001";
 pub(crate) const WITNESSCALC_CVM_MAGIC: &[u8] = b"wtns.cvm.001";
 
@@ -142,6 +142,7 @@ impl From<crate::proto::UnoOp> for UnoOperation {
             crate::proto::UnoOp::Id => UnoOperation::Id,
             crate::proto::UnoOp::Lnot => UnoOperation::Lnot,
             crate::proto::UnoOp::Bnot => UnoOperation::Bnot,
+            crate::proto::UnoOp::Sqrt => UnoOperation::Sqrt,
         }
     }
 }
@@ -183,31 +184,28 @@ impl From<crate::proto::TresOp> for TresOperation {
 
 pub fn serialize_witnesscalc_graph<W, T, NS>(
     mut w: W, nodes: &Nodes<T, NS>, witness_signals: &[usize],
-    input_signals: &InputSignalsInfo) -> std::io::Result<()>
+    input_infos: &[vm2::InputInfo], types: &[vm2::Type]) -> std::io::Result<()>
     where
         W: Write,
         T: FieldOps + 'static,
         NS: NodesStorage + 'static {
 
     let mut ptr = 0usize;
-    w.write_all(WITNESSCALC_GRAPH_MAGIC).unwrap();
-    ptr += WITNESSCALC_GRAPH_MAGIC.len();
+    w.write_all(WITNESSCALC_GRAPH_MAGIC_002).unwrap();
+    ptr += WITNESSCALC_GRAPH_MAGIC_002.len();
 
     w.write_u64::<LittleEndian>(nodes.nodes.len() as u64)?;
     ptr += 8;
 
     let metadata = crate::proto::GraphMetadata {
         witness_signals: witness_signals.iter().map(|x| *x as u32).collect::<Vec<u32>>(),
-        inputs: input_signals.iter().map(|(k, v)| {
-            let sig = crate::proto::SignalDescription {
-                offset: v.0 as u32,
-                len: v.1 as u32 };
-            (k.clone(), sig)
-        }).collect(),
+        // empty value, this value is used in 001 version, superseded by input_signal_info
+        inputs: HashMap::new(),
         prime: Some(crate::proto::BigUInt {
             value_le: nodes.prime().to_le_bytes()
         }),
         prime_str: nodes.prime_str(),
+        input_signal_info: serialize_input_signal_info(input_infos, types)?,
     };
 
     // capacity of buf should be enough to hold the largest message + 10 bytes
@@ -486,84 +484,6 @@ pub fn deserialize_witnesscalc_vm(
     })
 }
 
-// This function is unused, but it is a reference implementation of
-// wtns.graph.001 file format deserialization. There is another replacement
-// for this function — deserialize_witnesscalc_graph_from_bytes, but it
-// implements custom protobuf deserialization and may be not fully compatible.
-pub fn deserialize_witnesscalc_graph(
-    r: impl Read) -> std::io::Result<(Box<dyn NodesInterface>, Vec<usize>, InputSignalsInfo)> {
-
-    let mut br = WriteBackReader::new(r);
-    let mut magic = [0u8; WITNESSCALC_GRAPH_MAGIC.len()];
-
-    br.read_exact(&mut magic)?;
-
-    if !magic.eq(WITNESSCALC_GRAPH_MAGIC) {
-        return Err(Error::new(
-            ErrorKind::InvalidData, "Invalid magic"));
-    }
-
-    let nodes_num = br.read_u64::<LittleEndian>()?;
-    let mut nodes_pb = Vec::with_capacity(nodes_num as usize);
-    for _ in 0..nodes_num {
-        let n: crate::proto::Node = read_message(&mut br)?;
-        nodes_pb.push(n);
-        // let n2: Node = n.into();
-        // nodes.push(n2);
-    }
-
-    let md: crate::proto::GraphMetadata = read_message(&mut br)?;
-
-    let witness_signals = md.witness_signals
-        .iter()
-        .map(|x| *x as usize)
-        .collect::<Vec<usize>>();
-
-    let input_signals = md.inputs.iter()
-        .map(|(k, v)| {
-            (k.clone(), (v.offset as usize, v.len as usize))
-        })
-        .collect::<InputSignalsInfo>();
-
-    let outer_nodes: Box<dyn NodesInterface> = if (md.prime.is_none() && md.prime_str.is_empty())
-        || md.prime_str == "bn128" {
-
-        let prime = U254::from_str_radix(
-            "21888242871839275222246405745257275088548364400416034343698204186575808495617",
-            10).unwrap();
-
-        if md.prime.is_some() {
-            let prime_pb = md.prime.unwrap();
-            let prime2 = U254::from_le_slice(prime_pb.value_le.as_slice());
-            if prime2 != prime {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    format!("prime mismatch, want {}, actual {}",
-                            prime, prime2)));
-            }
-        }
-
-        let node_storage = VecNodes::new();
-        let mut nodes = Nodes::new(
-            prime, "bn128", node_storage);
-        for n in nodes_pb.iter() {
-            match &n.node {
-                Some(n) => nodes.push_proto(n),
-                None => {
-                    return Err(Error::new(ErrorKind::InvalidData, "empty node"));
-                }
-            }
-        }
-        Box::new(nodes)
-    } else {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("unknown prime {}", md.prime_str)));
-    };
-
-    Ok((outer_nodes, witness_signals, input_signals))
-}
-
 struct WriteBackReader<R: Read> {
     reader: R,
     buffer: Vec<u8>,
@@ -646,6 +566,185 @@ pub fn init_input_signals(
             }
         }
     }
+}
+
+pub fn serialize_input_infos<W: Write>(
+    w: &mut W,
+    input_infos: &[vm2::InputInfo],
+) -> std::io::Result<()> {
+    w.write_u32::<LittleEndian>(input_infos.len() as u32)?;
+    for input_info in input_infos {
+        w.write_u32::<LittleEndian>(input_info.name.len() as u32)?;
+        w.write_all(input_info.name.as_bytes())?;
+
+        w.write_u32::<LittleEndian>(input_info.offset as u32)?;
+
+        w.write_u32::<LittleEndian>(input_info.lengths.len() as u32)?;
+        for length in &input_info.lengths {
+            w.write_u32::<LittleEndian>(*length as u32)?;
+        }
+
+        match &input_info.type_id {
+            Some(type_id) => {
+                w.write_u8(1)?;
+                w.write_u32::<LittleEndian>(type_id.len() as u32)?;
+                w.write_all(type_id.as_bytes())?;
+            }
+            None => {
+                w.write_u8(0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn serialize_types<W: Write>(w: &mut W, types: &[vm2::Type]) -> std::io::Result<()> {
+    w.write_u32::<LittleEndian>(types.len() as u32)?;
+    for typ in types {
+        w.write_u32::<LittleEndian>(typ.name.len() as u32)?;
+        w.write_all(typ.name.as_bytes())?;
+
+        w.write_u32::<LittleEndian>(typ.fields.len() as u32)?;
+        for field in &typ.fields {
+            w.write_u32::<LittleEndian>(field.name.len() as u32)?;
+            w.write_all(field.name.as_bytes())?;
+
+            match &field.kind {
+                vm2::TypeFieldKind::Ff => {
+                    w.write_u8(0)?;
+                }
+                vm2::TypeFieldKind::Bus(bus_index) => {
+                    w.write_u8(1)?;
+                    w.write_u32::<LittleEndian>(*bus_index as u32)?;
+                }
+            }
+
+            w.write_u32::<LittleEndian>(field.offset as u32)?;
+            w.write_u32::<LittleEndian>(field.base_type_size as u32)?;
+
+            w.write_u32::<LittleEndian>(field.dims.len() as u32)?;
+            for dim in &field.dims {
+                w.write_u32::<LittleEndian>(*dim as u32)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn serialize_input_signal_info(
+    input_infos: &[vm2::InputInfo],
+    types: &[vm2::Type],
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    serialize_input_infos(&mut buf, input_infos)?;
+    serialize_types(&mut buf, types)?;
+    Ok(buf)
+}
+
+pub fn deserialize_input_infos<R: Read>(r: &mut R) -> std::io::Result<Vec<vm2::InputInfo>> {
+    let num_input_infos = r.read_u32::<LittleEndian>()? as usize;
+    let mut input_infos = Vec::with_capacity(num_input_infos);
+
+    for _ in 0..num_input_infos {
+        let name_len = r.read_u32::<LittleEndian>()? as usize;
+        let mut name_bytes = vec![0u8; name_len];
+        r.read_exact(&mut name_bytes)?;
+        let name = String::from_utf8(name_bytes)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in input name"))?;
+
+        let offset = r.read_u32::<LittleEndian>()? as usize;
+
+        let num_lengths = r.read_u32::<LittleEndian>()? as usize;
+        let mut lengths = Vec::with_capacity(num_lengths);
+        for _ in 0..num_lengths {
+            lengths.push(r.read_u32::<LittleEndian>()? as usize);
+        }
+
+        let has_type_id = r.read_u8()?;
+        let type_id = if has_type_id == 1 {
+            let type_id_len = r.read_u32::<LittleEndian>()? as usize;
+            let mut type_id_bytes = vec![0u8; type_id_len];
+            r.read_exact(&mut type_id_bytes)?;
+            Some(String::from_utf8(type_id_bytes)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in type_id"))?)
+        } else {
+            None
+        };
+
+        input_infos.push(vm2::InputInfo {
+            name,
+            offset,
+            lengths,
+            type_id,
+        });
+    }
+
+    Ok(input_infos)
+}
+
+pub fn deserialize_types<R: Read>(r: &mut R) -> std::io::Result<Vec<vm2::Type>> {
+    let num_types = r.read_u32::<LittleEndian>()? as usize;
+    let mut types = Vec::with_capacity(num_types);
+
+    for _ in 0..num_types {
+        let name_len = r.read_u32::<LittleEndian>()? as usize;
+        let mut name_bytes = vec![0u8; name_len];
+        r.read_exact(&mut name_bytes)?;
+        let name = String::from_utf8(name_bytes)
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in type name"))?;
+
+        let num_fields = r.read_u32::<LittleEndian>()? as usize;
+        let mut fields = Vec::with_capacity(num_fields);
+
+        for _ in 0..num_fields {
+            let field_name_len = r.read_u32::<LittleEndian>()? as usize;
+            let mut field_name_bytes = vec![0u8; field_name_len];
+            r.read_exact(&mut field_name_bytes)?;
+            let field_name = String::from_utf8(field_name_bytes)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in field name"))?;
+
+            let kind_tag = r.read_u8()?;
+            let kind = match kind_tag {
+                0 => vm2::TypeFieldKind::Ff,
+                1 => {
+                    let bus_index = r.read_u32::<LittleEndian>()? as usize;
+                    vm2::TypeFieldKind::Bus(bus_index)
+                }
+                _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid type field kind")),
+            };
+
+            let offset = r.read_u32::<LittleEndian>()? as usize;
+            let base_type_size = r.read_u32::<LittleEndian>()? as usize;
+
+            let num_dims = r.read_u32::<LittleEndian>()? as usize;
+            let mut dims = Vec::with_capacity(num_dims);
+            for _ in 0..num_dims {
+                dims.push(r.read_u32::<LittleEndian>()? as usize);
+            }
+
+            fields.push(vm2::TypeField {
+                name: field_name,
+                kind,
+                offset,
+                base_type_size,
+                dims,
+            });
+        }
+
+        types.push(vm2::Type {
+            name,
+            fields,
+        });
+    }
+
+    Ok(types)
+}
+
+pub fn deserialize_input_signal_info(data: &[u8]) -> std::io::Result<(Vec<vm2::InputInfo>, Vec<vm2::Type>)> {
+    let mut cursor = std::io::Cursor::new(data);
+    let input_infos = deserialize_input_infos(&mut cursor)?;
+    let types = deserialize_types(&mut cursor)?;
+    Ok((input_infos, types))
 }
 
 pub fn serialize_witnesscalc_vm2<T: FieldOps>(
@@ -736,71 +835,8 @@ pub fn serialize_witnesscalc_vm2<T: FieldOps>(
     // Write signals_num
     w.write_u32::<LittleEndian>(circuit.signals_num as u32)?;
 
-    // Write input_infos
-    w.write_u32::<LittleEndian>(circuit.input_infos.len() as u32)?;
-    for input_info in &circuit.input_infos {
-        // Write name
-        w.write_u32::<LittleEndian>(input_info.name.len() as u32)?;
-        w.write_all(input_info.name.as_bytes())?;
-
-        // Write offset
-        w.write_u32::<LittleEndian>(input_info.offset as u32)?;
-
-        // Write lengths
-        w.write_u32::<LittleEndian>(input_info.lengths.len() as u32)?;
-        for length in &input_info.lengths {
-            w.write_u32::<LittleEndian>(*length as u32)?;
-        }
-
-        // Write type_id
-        match &input_info.type_id {
-            Some(type_id) => {
-                w.write_u8(1)?; // Has type_id
-                w.write_u32::<LittleEndian>(type_id.len() as u32)?;
-                w.write_all(type_id.as_bytes())?;
-            }
-            None => {
-                w.write_u8(0)?; // No type_id
-            }
-        }
-    }
-
-    // Write types
-    w.write_u32::<LittleEndian>(circuit.types.len() as u32)?;
-    for typ in &circuit.types {
-        // Write type name
-        w.write_u32::<LittleEndian>(typ.name.len() as u32)?;
-        w.write_all(typ.name.as_bytes())?;
-
-        // Write fields
-        w.write_u32::<LittleEndian>(typ.fields.len() as u32)?;
-        for field in &typ.fields {
-            // Write field name
-            w.write_u32::<LittleEndian>(field.name.len() as u32)?;
-            w.write_all(field.name.as_bytes())?;
-
-            // Write field kind
-            match &field.kind {
-                vm2::TypeFieldKind::Ff => {
-                    w.write_u8(0)?;
-                }
-                vm2::TypeFieldKind::Bus(bus_index) => {
-                    w.write_u8(1)?;
-                    w.write_u32::<LittleEndian>(*bus_index as u32)?;
-                }
-            }
-
-            // Write offset and size
-            w.write_u32::<LittleEndian>(field.offset as u32)?;
-            w.write_u32::<LittleEndian>(field.size as u32)?;
-
-            // Write dims
-            w.write_u32::<LittleEndian>(field.dims.len() as u32)?;
-            for dim in &field.dims {
-                w.write_u32::<LittleEndian>(*dim as u32)?;
-            }
-        }
-    }
+    serialize_input_infos(&mut w, &circuit.input_infos)?;
+    serialize_types(&mut w, &circuit.types)?;
 
     Ok(())
 }
@@ -937,108 +973,8 @@ pub fn deserialize_witnesscalc_vm2_body<T: FieldOps>(
     // Read signals_num
     let signals_num = r.read_u32::<LittleEndian>()? as usize;
 
-    // Read input_infos
-    let num_input_infos = r.read_u32::<LittleEndian>()? as usize;
-    let mut input_infos = Vec::with_capacity(num_input_infos);
-
-    for _ in 0..num_input_infos {
-        // Read name
-        let name_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut name_bytes = vec![0u8; name_len];
-        r.read_exact(&mut name_bytes)?;
-        let name = String::from_utf8(name_bytes)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in input name"))?;
-
-        // Read offset
-        let offset = r.read_u32::<LittleEndian>()? as usize;
-
-        // Read lengths
-        let num_lengths = r.read_u32::<LittleEndian>()? as usize;
-        let mut lengths = Vec::with_capacity(num_lengths);
-        for _ in 0..num_lengths {
-            lengths.push(r.read_u32::<LittleEndian>()? as usize);
-        }
-
-        // Read type_id
-        let has_type_id = r.read_u8()?;
-        let type_id = if has_type_id == 1 {
-            let type_id_len = r.read_u32::<LittleEndian>()? as usize;
-            let mut type_id_bytes = vec![0u8; type_id_len];
-            r.read_exact(&mut type_id_bytes)?;
-            Some(String::from_utf8(type_id_bytes)
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in type_id"))?)
-        } else {
-            None
-        };
-
-        input_infos.push(vm2::InputInfo {
-            name,
-            offset,
-            lengths,
-            type_id,
-        });
-    }
-
-    // Read types
-    let num_types = r.read_u32::<LittleEndian>()? as usize;
-    let mut types = Vec::with_capacity(num_types);
-
-    for _ in 0..num_types {
-        // Read type name
-        let name_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut name_bytes = vec![0u8; name_len];
-        r.read_exact(&mut name_bytes)?;
-        let name = String::from_utf8(name_bytes)
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in type name"))?;
-
-        // Read fields
-        let num_fields = r.read_u32::<LittleEndian>()? as usize;
-        let mut fields = Vec::with_capacity(num_fields);
-
-        for _ in 0..num_fields {
-            // Read field name
-            let field_name_len = r.read_u32::<LittleEndian>()? as usize;
-            let mut field_name_bytes = vec![0u8; field_name_len];
-            r.read_exact(&mut field_name_bytes)?;
-            let field_name = String::from_utf8(field_name_bytes)
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid UTF-8 in field name"))?;
-
-            // Read field kind
-            let kind_tag = r.read_u8()?;
-            let kind = match kind_tag {
-                0 => vm2::TypeFieldKind::Ff,
-                1 => {
-                    let bus_index = r.read_u32::<LittleEndian>()? as usize;
-                    vm2::TypeFieldKind::Bus(bus_index)
-                }
-                _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid type field kind")),
-            };
-
-            // Read offset and size
-            let offset = r.read_u32::<LittleEndian>()? as usize;
-            let size = r.read_u32::<LittleEndian>()? as usize;
-
-            // Read dims
-            let num_dims = r.read_u32::<LittleEndian>()? as usize;
-            let mut dims = Vec::with_capacity(num_dims);
-            for _ in 0..num_dims {
-                dims.push(r.read_u32::<LittleEndian>()? as usize);
-            }
-
-            fields.push(vm2::TypeField {
-                name: field_name,
-                kind,
-                offset,
-                size,
-                dims,
-            });
-        }
-
-        types.push(vm2::Type {
-            name,
-            fields,
-        });
-    }
+    let input_infos = deserialize_input_infos(&mut r)?;
+    let types = deserialize_types(&mut r)?;
 
     Ok(vm2::Circuit {
         main_template_id,
@@ -1057,11 +993,12 @@ pub fn deserialize_witnesscalc_vm2_body<T: FieldOps>(
 mod tests {
     use num_traits::Num;
     use std::collections::HashMap;
-    use crate::graph::{Node, Operation, TresOperation, UnoOperation};
+    use crate::graph::{Node, NodesInterface, Operation, TresOperation, UnoOperation, VecNodes};
     use byteorder::ByteOrder;
     use crate::vm::ComponentTmpl;
-    use crate::field::{bn254_prime, FieldOperations, U254, U64};
-    use crate::storage::proto_deserializer::deserialize_witnesscalc_graph_from_bytes;
+    use crate::field::{bls12381_prime, bn254_prime, FieldOperations, U254, U255, U64};
+    use crate::InputSignalsInfo;
+    use crate::storage::proto_deserializer::{deserialize_witnesscalc_graph_from_bytes, InputInfo};
     use super::*;
 
     #[test]
@@ -1169,28 +1106,31 @@ mod tests {
 
         let witness_signals = vec![4, 1];
 
+        let input_infos = vec![
+            vm2::InputInfo {
+                name: "sig1".to_string(),
+                offset: 1,
+                lengths: vec![3],
+                type_id: None,
+            },
+            vm2::InputInfo {
+                name: "sig2".to_string(),
+                offset: 4,
+                lengths: vec![1],
+                type_id: None,
+            },
+        ];
+        let types: Vec<vm2::Type> = vec![];
+
+        // Build expected InputSignalsInfo for verification
         let mut input_signals: InputSignalsInfo = HashMap::new();
         input_signals.insert("sig1".to_string(), (1, 3));
-        input_signals.insert("sig2".to_string(), (5, 1));
+        input_signals.insert("sig2".to_string(), (4, 1));
 
         let mut tmp = Vec::new();
-        serialize_witnesscalc_graph(&mut tmp, &nodes, &witness_signals, &input_signals).unwrap();
+        serialize_witnesscalc_graph(&mut tmp, &nodes, &witness_signals, &input_infos, &types).unwrap();
 
-        let mut reader = std::io::Cursor::new(&tmp);
-
-        let (nodes_res, witness_signals_res, input_signals_res) =
-            deserialize_witnesscalc_graph(&mut reader).unwrap();
-
-        match nodes_res.as_any().downcast_ref::<Nodes<U254, VecNodes>>() {
-            Some(t) => {
-                assert_eq!(&nodes, t);
-            },
-            None => panic!(),
-        }
-        assert_eq!(input_signals, input_signals_res);
-        assert_eq!(witness_signals, witness_signals_res);
-
-        let (nodes_res, witness_signals_res, input_signals_res) =
+        let (nodes_res, witness_signals_res, inputs_info_res) =
             deserialize_witnesscalc_graph_from_bytes(&tmp).unwrap();
         match nodes_res.as_any().downcast_ref::<Nodes<U254, VecNodes>>() {
             Some(t) => {
@@ -1199,8 +1139,12 @@ mod tests {
             None => panic!(),
         }
 
-        assert_eq!(input_signals, input_signals_res);
         assert_eq!(witness_signals, witness_signals_res);
+        let want_inputs_info = InputInfo::V2 {
+            input_info: input_infos.clone(),
+            types: types.clone(),
+        };
+        assert_eq!(want_inputs_info, inputs_info_res);
 
         let metadata_start = LittleEndian::read_u64(&tmp[tmp.len() - 8..]);
 
@@ -1210,21 +1154,136 @@ mod tests {
 
         let prime = nodes.prime();
         let prime_bytes: Vec<u8> = <U254 as FieldOps>::to_le_bytes(&prime);
+        let expected_blob = serialize_input_signal_info(&input_infos, &types).unwrap();
         let metadata_want = crate::proto::GraphMetadata {
             witness_signals: vec![4, 1],
-            inputs: input_signals.iter().map(|(k, v)| {
-                (k.clone(), SignalDescription {
-                    offset: v.0 as u32,
-                    len: v.1 as u32
-                })
-            }).collect(),
+            inputs: HashMap::new(),
             prime: Some(crate::proto::BigUInt {
                 value_le: prime_bytes,
             }),
             prime_str: nodes.prime_str(),
+            input_signal_info: expected_blob,
         };
 
         assert_eq!(metadata, metadata_want);
+    }
+
+    // The field type of a loaded graph is chosen from the bit length of the
+    // prime stored in the file. A graph over the 255-bit BLS12-381 scalar
+    // field must come back as Nodes<U255, _>.
+    #[test]
+    fn test_graph_serialization_bls12381() {
+        let mut nodes = Nodes::new(bls12381_prime, "bls12381", VecNodes::new());
+        nodes.push(Node::Input(0));
+        // -1 is p - 1: it uses all 255 bits and does not fit the 254-bit
+        // type used for bn128.
+        let c = (&nodes.ff).parse_str("-1").unwrap();
+        assert_eq!(255, <U255 as FieldOps>::bit_len(c));
+        nodes.const_node_idx_from_value(c);
+        let c = (&nodes.ff).parse_str("7").unwrap();
+        nodes.const_node_idx_from_value(c);
+        nodes.push_noopt(Node::UnoOp(UnoOperation::Neg, 0));
+        nodes.push_noopt(Node::Op(Operation::Mul, 1, 2));
+        nodes.push_noopt(Node::TresOp(TresOperation::TernCond, 1, 2, 3));
+
+        let witness_signals = vec![4, 1];
+        let input_infos = vec![
+            vm2::InputInfo {
+                name: "sig1".to_string(),
+                offset: 1,
+                lengths: vec![],
+                type_id: None,
+            },
+        ];
+        let types: Vec<vm2::Type> = vec![];
+
+        let mut tmp = Vec::new();
+        serialize_witnesscalc_graph(
+            &mut tmp, &nodes, &witness_signals, &input_infos, &types).unwrap();
+
+        let (nodes_res, witness_signals_res, inputs_info_res) =
+            deserialize_witnesscalc_graph_from_bytes(&tmp).unwrap();
+
+        let nodes_res = nodes_res.as_any();
+        assert!(
+            nodes_res.downcast_ref::<Nodes<U254, VecNodes>>().is_none(),
+            "a 255-bit prime must not be loaded into the 254-bit field type");
+        let nodes_res = nodes_res.downcast_ref::<Nodes<U255, VecNodes>>()
+            .expect("graph over bls12381 should be loaded as Nodes<U255, _>");
+        assert_eq!(&nodes, nodes_res);
+        assert_eq!(bls12381_prime, nodes_res.prime());
+        assert_eq!("bls12381", nodes_res.prime_str());
+
+        assert_eq!(witness_signals, witness_signals_res);
+        let want_inputs_info = InputInfo::V2 {
+            input_info: input_infos,
+            types,
+        };
+        assert_eq!(want_inputs_info, inputs_info_res);
+    }
+
+    // A prime of a size no field type exists for is an error, not a panic.
+    #[test]
+    fn test_graph_deserialization_unsupported_prime() {
+        // 2^128 + 51 has 129 bits (whether it is prime does not matter here).
+        let prime = <U254 as FieldOps>::from_str(
+            "340282366920938463463374607431768211507").unwrap();
+        let nodes = Nodes::new(prime, "notacurve", VecNodes::new());
+
+        let mut tmp = Vec::new();
+        serialize_witnesscalc_graph(&mut tmp, &nodes, &[], &[], &[]).unwrap();
+
+        let err = match deserialize_witnesscalc_graph_from_bytes(&tmp) {
+            Ok(_) => panic!("expected an error for a 129-bit prime"),
+            Err(e) => e,
+        };
+        assert_eq!(std::io::ErrorKind::InvalidData, err.kind());
+        assert_eq!("unsupported prime notacurve: 129 bits", err.to_string());
+    }
+
+    // Files written before the prime was stored in the metadata are bn128.
+    #[test]
+    fn test_graph_deserialization_no_stored_prime() {
+        let mut nodes = Nodes::new(bn254_prime, "bn128", VecNodes::new());
+        nodes.push(Node::Input(0));
+        let c = (&nodes.ff).parse_str("-1").unwrap();
+        nodes.const_node_idx_from_value(c);
+
+        let mut tmp = Vec::new();
+        serialize_witnesscalc_graph(&mut tmp, &nodes, &[1], &[], &[]).unwrap();
+
+        // The file ends with the metadata message and its 8-byte offset.
+        let md_offset_at = tmp.len() - 8;
+        let md_offset = LittleEndian::read_u64(&tmp[md_offset_at..]) as usize;
+        let mut md = crate::proto::GraphMetadata::decode_length_delimited(
+            &tmp[md_offset..md_offset_at]).unwrap();
+        assert!(md.prime.is_some());
+        md.prime = None;
+        md.prime_str = String::new();
+        tmp.truncate(md_offset);
+        md.encode_length_delimited(&mut tmp).unwrap();
+        tmp.extend_from_slice(&(md_offset as u64).to_le_bytes());
+
+        let (nodes_res, witness_signals_res, _) =
+            deserialize_witnesscalc_graph_from_bytes(&tmp).unwrap();
+        let nodes_res = nodes_res.as_any()
+            .downcast_ref::<Nodes<U254, VecNodes>>()
+            .expect("graph without a stored prime should be Nodes<U254, _>");
+        assert_eq!(&nodes, nodes_res);
+        assert_eq!(bn254_prime, nodes_res.prime());
+        assert_eq!("bn128", nodes_res.prime_str());
+        assert_eq!(vec![1], witness_signals_res);
+
+        // The name of another prime without the prime is not a legacy file.
+        tmp.truncate(md_offset);
+        md.prime_str = "bls12381".to_string();
+        md.encode_length_delimited(&mut tmp).unwrap();
+        tmp.extend_from_slice(&(md_offset as u64).to_le_bytes());
+        let err = match deserialize_witnesscalc_graph_from_bytes(&tmp) {
+            Ok(_) => panic!("expected an error for a missing bls12381 prime"),
+            Err(e) => e,
+        };
+        assert_eq!(std::io::ErrorKind::InvalidData, err.kind());
     }
 
     #[test]
@@ -1388,14 +1447,14 @@ mod tests {
                             name: "field1".to_string(),
                             kind: vm2::TypeFieldKind::Ff,
                             offset: 0,
-                            size: 1,
+                            base_type_size: 1,
                             dims: vec![],
                         },
                         vm2::TypeField {
                             name: "field2".to_string(),
                             kind: vm2::TypeFieldKind::Bus(0), // Index 0 in types vector
                             offset: 1,
-                            size: 5,
+                            base_type_size: 5,
                             dims: vec![2, 3],
                         },
                     ],
@@ -1467,7 +1526,7 @@ mod tests {
                     _ => panic!("Type field kind mismatch"),
                 }
                 assert_eq!(f1.offset, f2.offset);
-                assert_eq!(f1.size, f2.size);
+                assert_eq!(f1.base_type_size, f2.base_type_size);
                 assert_eq!(f1.dims, f2.dims);
             }
         }
@@ -1573,7 +1632,7 @@ mod tests {
                             name: "フィールド".to_string(), // Japanese characters
                             kind: vm2::TypeFieldKind::Bus(0), // Index 0 in types vector
                             offset: 0,
-                            size: 1,
+                            base_type_size: 1,
                             dims: vec![],
                         },
                     ],
