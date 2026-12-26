@@ -1,6 +1,6 @@
 use compiler::circuit_design::template::TemplateCode;
 use compiler::compiler_interface::{run_compiler, Circuit, Config, VCP};
-use compiler::intermediate_representation::ir_interface::{AccessType, AddressType, BranchBucket, ComputeBucket, CreateCmpBucket, FinalData, InputInformation, Instruction, InstructionPointer, LoadBucket, LocationRule, ObtainMeta, OperatorType, ReturnBucket, ReturnType, SizeOption, StatusInput, StoreBucket, ValueBucket, ValueType};
+use compiler::intermediate_representation::ir_interface::{AccessType, AddressType, BranchBucket, CallBucket, ComputeBucket, CreateCmpBucket, FinalData, InputInformation, Instruction, InstructionPointer, LoadBucket, LocationRule, ObtainMeta, OperatorType, ReturnBucket, ReturnType, SizeOption, StatusInput, StoreBucket, ValueBucket, ValueType};
 use constraint_generation::{build_circuit, BuildConfig};
 use program_structure::error_definition::Report;
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,7 +181,15 @@ where
     T: FieldOps + 'static,
     NS: NodesStorage + 'static {
 
-    assert!(size > 0, "size = {}", size);
+    if size == 0 {
+        // A zero-length array signal store is legitimate circom (e.g. a
+        // subcomponent input sized by a constant that evaluates to 0, such
+        // as DG15_BLOCK_NUMBER=0 in passport-zk-circuits' "_NA" variants).
+        // Every call site below treats a size-0 fetch as a no-op already
+        // (the `for i in 0..size` loops just don't run), so short-circuit
+        // here instead of asserting.
+        return vec![];
+    }
 
     if size == 1 {
         // operator_argument_instruction implements much more cases than
@@ -246,10 +254,11 @@ where
                                 indexes, call_stack)
                         }
                     };
-                    let signal_offset = cmp.subcomponents[subcomponent_idx]
+                    let sub_cmp = cmp.subcomponents[subcomponent_idx]
                         .as_ref()
-                        .unwrap()
-                        .signal_offset;
+                        .unwrap();
+                    let signal_offset = sub_cmp.signal_offset;
+                    let sub_cmp_has_run = sub_cmp.has_run;
 
                     if ctx.print_debug {
                         let location_rule = match load_bucket.src {
@@ -266,12 +275,8 @@ where
 
                     let mut result = Vec::with_capacity(size);
                     for i in 0..size {
-                        let signal_node = ctx.signal_node_idx[signal_idx + i];
-                        assert_ne!(
-                            signal_node, usize::MAX,
-                            "signal {}/{}/{} is not set yet",
-                            cmp.signal_offset, signal_idx, i);
-                        result.push(signal_node);
+                        result.push(load_subcmp_signal_node(
+                            ctx, sub_cmp_has_run, signal_idx + i, call_stack));
                     }
                     result
                 }
@@ -569,8 +574,10 @@ where
                         }
                     };
 
-                    let signal_offset = cmp.subcomponents[subcomponent_idx]
-                        .as_ref().unwrap().signal_offset;
+                    let sub_cmp = cmp.subcomponents[subcomponent_idx]
+                        .as_ref().unwrap();
+                    let signal_offset = sub_cmp.signal_offset;
+                    let sub_cmp_has_run = sub_cmp.has_run;
 
                     if ctx.print_debug {
                         println!(
@@ -579,10 +586,9 @@ where
                             signal_idx, signal_offset + signal_idx);
                     }
 
-                    let signal_idx = signal_offset + signal_idx;
-                    let signal_node = ctx.signal_node_idx[signal_idx];
-                    assert_ne!(signal_node, usize::MAX, "signal is not set yet");
-                    signal_node
+                    load_subcmp_signal_node(
+                        ctx, sub_cmp_has_run, signal_offset + signal_idx,
+                        call_stack)
                 }
                 AddressType::Variable => {
                     match load_bucket.src {
@@ -829,6 +835,7 @@ where
             template_id,
             signal_offset,
             number_of_inputs: tmpl.number_of_inputs,
+            has_run: false,
             component_offset,
             vars: vec![None; tmpl.var_stack_depth],
             subcomponents: Vec::with_capacity(tmpl.number_of_components),
@@ -1731,6 +1738,79 @@ fn store_function_variable<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     (v, lvar_idx)
 }
 
+// Runs a function call that is itself the single instruction of a ternary
+// operation's if/else branch (e.g. `ret = someFn(...)` inside a signal-
+// dependent `if`). Mirrors store_function_variable's contract/signature so
+// both can be used interchangeably by the ternary-branch matcher below, but
+// where store_function_variable pulls (Var, lvar_idx) out of a plain
+// Instruction::Store, this evaluates the call (same logic as the
+// Instruction::Call arm of process_function_instruction) and pulls
+// (Var, lvar_idx) out of its ReturnType::Final destination info instead of
+// writing the call's result into fn_vars directly - the caller still needs
+// the raw Var to combine with the other branch into a TernCond node first.
+fn call_function_for_ternary<T: FieldOps + 'static, NS: NodesStorage + 'static>(
+    ctx: &mut BuildCircuitContext<T, NS>, call_bucket: &CallBucket,
+    fn_vars: &mut Vec<Option<Var<T>>>, call_stack: &Vec<String>) -> (Var<T>, usize) {
+
+    let mut new_fn_vars: Vec<Option<Var<T>>> = vec![None; call_bucket.arena_size];
+
+    let mut count: usize = 0;
+    for (idx, inst2) in call_bucket.arguments.iter().enumerate() {
+        let arg_size =
+            expect_single_size(&call_bucket.argument_types[idx].size);
+        let args = calc_function_expression_n(
+            inst2, fn_vars, ctx.nodes, arg_size, call_stack);
+        for arg in args {
+            new_fn_vars[count] = Some(arg);
+            count += 1;
+        }
+    }
+
+    let r = run_function(ctx, &call_bucket.symbol, &mut new_fn_vars, call_stack);
+
+    let final_data = match call_bucket.return_info {
+        ReturnType::Intermediate { .. } => {
+            panic!(
+                "intermediate return is not supported for a function call \
+                 inside a ternary operation branch: {}",
+                call_stack.join(" -> "));
+        }
+        ReturnType::Final(ref final_data) => final_data,
+    };
+
+    assert!(matches!(final_data.dest_address_type, AddressType::Variable),
+            "functions can store only inside variables: dest_address_type: {}",
+            final_data.dest_address_type.to_string());
+
+    let (location, template_header) = match &final_data.dest {
+        LocationRule::Indexed { location, template_header } => (location, template_header),
+        LocationRule::Mapped { .. } => {
+            panic!("location rule supposed to be Indexed for variables");
+        }
+    };
+
+    let lvar_idx = calc_function_expression(location, fn_vars, ctx.nodes, call_stack)
+        .must_const_usize(ctx.nodes, call_stack);
+
+    let dest_size = expect_single_size(&final_data.context.size);
+    assert_eq!(
+        dest_size, 1,
+        "variable size in ternary expression must be 1: {}, {}:{}",
+        template_header.as_ref().unwrap_or(&"-".to_string()),
+        call_stack.join(" -> "), call_bucket.get_line());
+
+    let v = match r {
+        FnReturn::FnVar { idx, ln } => {
+            assert_eq!(ln, 1);
+            new_fn_vars[idx].clone().unwrap_or_else(|| panic!(
+                "return value is not set {}: {}", idx, call_stack.join(" -> ")))
+        }
+        FnReturn::Value(v) => v,
+    };
+
+    (v, lvar_idx)
+}
+
 fn process_function_instruction<T, NS>(
     ctx: &mut BuildCircuitContext<T, NS>, inst: &InstructionPointer,
     fn_vars: &mut Vec<Option<Var<T>>>,
@@ -1833,6 +1913,10 @@ where
                             store_function_variable(
                                 store_bucket, fn_vars, ctx.nodes, call_stack)
                         }
+                        Instruction::Call(ref call_bucket) => {
+                            call_function_for_ternary(
+                                ctx, call_bucket, fn_vars, call_stack)
+                        }
                         Instruction::Return(ref return_bucket) => {
                             let ret = build_return(
                                 return_bucket, fn_vars, ctx.nodes, call_stack);
@@ -1885,6 +1969,10 @@ where
                             Instruction::Store(ref store_bucket) => {
                                 store_function_variable(
                                     store_bucket, fn_vars, ctx.nodes, call_stack)
+                            }
+                            Instruction::Call(ref call_bucket) => {
+                                call_function_for_ternary(
+                                    ctx, call_bucket, fn_vars, call_stack)
                             }
                             _ => {
                                 panic!(
@@ -2011,6 +2099,8 @@ struct ComponentInstance<T: FieldOps> {
     template_id: usize,
     signal_offset: usize,
     number_of_inputs: usize,
+    // true once run_template was called for this component
+    has_run: bool,
     component_offset: usize, // global component index
     vars: Vec<Option<Var<T>>>,
     subcomponents: Vec<Option<ComponentInstance<T>>>,
@@ -2104,6 +2194,33 @@ impl<T: FieldOps + 'static> Var<T> {
     }
 }
 
+// Returns the node of a subcomponent signal that is being read.
+//
+// A template may legitimately never assign some of its output signals (e.g.
+// one index of an output array in a recursion base case). circom's own
+// witness generators leave such signals at 0, so a signal that is still
+// unset after its subcomponent has run is read as the constant 0. The
+// signal slot itself is left unset on purpose: pinning it to the zero node
+// would make associate_signal_to_node silently drop a later store.
+//
+// circom does not allow reading an output of a subcomponent before all its
+// inputs are set (error T3001), so an unset signal of a subcomponent that
+// has not run yet means the instructions were processed in a wrong order.
+fn load_subcmp_signal_node<T: FieldOps + 'static, NS: NodesStorage + 'static>(
+    ctx: &mut BuildCircuitContext<T, NS>, sub_cmp_has_run: bool,
+    signal_idx: usize, call_stack: &[String]) -> usize {
+
+    let signal_node = ctx.signal_node_idx[signal_idx];
+    if signal_node != usize::MAX {
+        return signal_node;
+    }
+    assert!(
+        sub_cmp_has_run,
+        "signal #{} is not set yet and its subcomponent has not run: {}",
+        signal_idx, call_stack.join(" -> "));
+    ctx.nodes.const_node_idx_from_value(T::zero())
+}
+
 fn load_n<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     ctx: &mut BuildCircuitContext<T, NS>, load_bucket: &LoadBucket,
     cmp: &mut ComponentInstance<T>, size: usize,
@@ -2166,8 +2283,10 @@ fn load_n<T: FieldOps + 'static, NS: NodesStorage + 'static>(
                         call_stack)
                 }
             };
-            let signal_offset = cmp.subcomponents[subcomponent_idx]
-                .as_ref().unwrap().signal_offset;
+            let sub_cmp = cmp.subcomponents[subcomponent_idx]
+                .as_ref().unwrap();
+            let signal_offset = sub_cmp.signal_offset;
+            let sub_cmp_has_run = sub_cmp.has_run;
 
             if ctx.print_debug {
                 let location_rule = match load_bucket.src {
@@ -2184,13 +2303,8 @@ fn load_n<T: FieldOps + 'static, NS: NodesStorage + 'static>(
             let mut result = Vec::with_capacity(size);
             for i in 0..size {
                 let node_idx = if i < available_len {
-                    let idx = base_idx + i;
-                    let signal_node = ctx.signal_node_idx[idx];
-                    if signal_node == usize::MAX {
-                        ctx.nodes.const_node_idx_from_value(T::zero())
-                    } else {
-                        signal_node
-                    }
+                    load_subcmp_signal_node(
+                        ctx, sub_cmp_has_run, base_idx + i, call_stack)
                 } else {
                     ctx.nodes.const_node_idx_from_value(T::zero())
                 };
@@ -2424,6 +2538,11 @@ fn run_template<T: FieldOps + 'static, NS: NodesStorage + 'static>(
     cmp: &mut ComponentInstance<T>) {
 
     let tmpl = &ctx.templates[cmp.template_id];
+
+    assert!(
+        !cmp.has_run, "template {}_{} is run twice for the same component: {}",
+        tmpl.name, tmpl.id, call_stack.join(" -> "));
+    cmp.has_run = true;
 
     let tmpl_name: String = format!("{}_{}", tmpl.name, tmpl.id);
     let mut call_stack = call_stack.to_owned();
@@ -2976,7 +3095,19 @@ where
     };
 
     if run_component {
-        run_template(ctx, call_stack, sub_cmp)
+        if sub_cmp.has_run {
+            // A zero-length store does not change number_of_inputs, so it
+            // can ask to run a component that has already been run: either
+            // on creation (the zero-length array is its only input) or by
+            // the store of its last non-empty input. Anything else setting
+            // an input of a component that has already run is a bug.
+            assert!(
+                src_node_idxs.is_empty(),
+                "subcomponent {} input is set after the subcomponent has run: {}",
+                subcomponent_idx, call_stack.join(" -> "));
+        } else {
+            run_template(ctx, call_stack, sub_cmp)
+        }
     }
 }
 
