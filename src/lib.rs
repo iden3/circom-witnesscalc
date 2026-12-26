@@ -7,6 +7,7 @@ pub mod graph;
 pub mod storage;
 pub mod vm;
 pub mod vm2;
+mod input_diagnostics;
 mod vm2_setup;
 pub mod ast;
 
@@ -25,6 +26,10 @@ use ark_bn254::Fr;
 use ark_ff::{BigInteger, PrimeField};
 use indicatif::{ProgressBar, ProgressStyle};
 use crate::field::{bls12381_prime, bn254_prime, Field, FieldOperations, FieldOps, U254, U255, U64};
+use crate::input_diagnostics::{
+    format_input_mapping_names, format_missing_input_mapping_message, json_value_kind,
+    missing_input_mapping_names,
+};
 use crate::storage::proto_deserializer::{deserialize_witnesscalc_graph_from_bytes, InputInfo};
 use crate::storage::{deserialize_witnesscalc_vm2_body, read_witnesscalc_vm2_header, WITNESSCALC_CVM_MAGIC, WITNESSCALC_GRAPH_MAGIC_002, WITNESSCALC_GRAPH_MAGIC_001};
 use crate::vm2::{execute, Circuit, Component};
@@ -251,26 +256,51 @@ fn init_inputs_from_inputs_mapping<T: FieldOps>(
     }
     let mut inputs = vec![T::zero(); inputs_len];
     inputs[0] = T::one();
+    let mut inputs_set = vec![false; inputs_len];
+    inputs_set[0] = true;
     let mut inputs_filled = 1;
     for (key, value) in input_list {
         match inputs_info.get(key) {
             None => {
-                return Err(anyhow!("Invalid input signal name for the circuit: {}", key).into());
+                return Err(anyhow!(
+                    "invalid input signal {}; expected one of: {}",
+                    key,
+                    format_input_mapping_names(inputs_info)).into());
             }
             Some(&(offset, len)) => {
                 if len != value.len() {
-                    return Err(anyhow!("Invalid input signal {} length: {}", key, len).into());
+                    return Err(anyhow!(
+                        "invalid input signal {} length: got {}, expected {}",
+                        key,
+                        value.len(),
+                        len).into());
                 }
                 for (i, v) in value.iter().enumerate() {
                     inputs[offset + i] = *v;
+                    inputs_set[offset + i] = true;
                     inputs_filled += 1;
                 }
             }
         }
     };
 
+    // inputs_filled counts the slots written above; comparing it to inputs_len
+    // catches the overlapping/gapped-offset case that the per-name missing check
+    // below cannot see (every named input set, yet the totals still disagree).
     if inputs_filled != inputs_len {
-        return Err(anyhow!("Invalid input signal count: {}, expected {}", inputs_filled, inputs_len).into());
+        // Common case: name the inputs whose slots are still unset.
+        let missing = missing_input_mapping_names(inputs_info, &inputs_set);
+        if !missing.is_empty() {
+            return Err(anyhow!(
+                "{}",
+                format_missing_input_mapping_message(&missing)).into());
+        }
+        // Fallback reached only on malformed metadata (gapped/overlapping
+        // offsets) where no single input name can be pointed to.
+        return Err(anyhow!(
+            "invalid input signal count: got {}, expected {}",
+            inputs_filled,
+            inputs_len).into());
     }
 
     Ok(inputs)
@@ -374,15 +404,23 @@ fn flatten_array<T: FieldOps>(
 
     match v {
         serde_json::Value::String(s) => {
-            let i = ff.parse_str(s)?;
+            let i = ff.parse_str(s)
+                .map_err(|e| -> Box<dyn std::error::Error> {
+                    anyhow!("invalid field value at {}: {}", key, e).into()
+                })?;
             vals.push(i);
         }
         serde_json::Value::Number(n) => {
             if !n.is_u64() {
-                return Err(anyhow!("signal value is not a positive integer: {}", key).into());
+                return Err(anyhow!(
+                    "invalid field value at {}: expected positive integer, got number",
+                    key).into());
             }
             let n = n.as_u64().unwrap().to_string();
-            let i = ff.parse_str(&n)?;
+            let i = ff.parse_str(&n)
+                .map_err(|e| -> Box<dyn std::error::Error> {
+                    anyhow!("invalid field value at {}: {}", key, e).into()
+                })?;
             vals.push(i);
         }
         serde_json::Value::Array(arr) => {
@@ -393,8 +431,9 @@ fn flatten_array<T: FieldOps>(
         }
         _ => {
             return Err(anyhow!(
-                "value for key {} must be an a number as a string, as a number of an array of strings or numbers",
-                key).into());
+                "invalid field value at {}: expected string, number, or array, got {}",
+                key,
+                json_value_kind(v)).into());
         }
     };
 
@@ -441,7 +480,9 @@ pub fn deserialize_and_flatten_inputs<T: FieldOps>(
     let map = if let serde_json::Value::Object(map) = v {
         map
     } else {
-        return Err(anyhow!("inputs must be an object").into());
+        return Err(anyhow!(
+            "inputs must be an object, got {}",
+            json_value_kind(&v)).into());
     };
 
     let mut inputs: HashMap<String, Vec<T>> = HashMap::new();
@@ -456,8 +497,9 @@ pub fn deserialize_and_flatten_inputs<T: FieldOps>(
             }
             _ => {
                 return Err(anyhow!(
-                    "value for key {} must be an a number as a string, as a number of an array of strings or numbers",
-                    k.clone()).into());
+                    "invalid input value at {}: expected string, number, or array, got {}",
+                    k.clone(),
+                    json_value_kind(&v)).into());
             }
         };
         inputs.insert(k.clone(), vals);
@@ -633,7 +675,8 @@ mod tests {
         let data = r#"{"v":{"a":1,"b":{"c":2},"d":[3,4]}}"#;
         let ff = Field::new(bn254_prime);
         let err = super::deserialize_and_flatten_inputs::<U254>(data.as_bytes(), &ff).unwrap_err();
-        assert!(err.to_string().contains("value for key v must be an a number as a string, as a number of an array of strings or numbers"));
+        assert!(err.to_string().contains("invalid input value at v"));
+        assert!(err.to_string().contains("got object"));
 
         let data = r#"{"v":"1", "b": [[1, "2"], [3]]}"#;
         let res = super::deserialize_and_flatten_inputs::<U254>(data.as_bytes(), &ff).unwrap();
@@ -644,6 +687,93 @@ mod tests {
             U254::from(2),
             U254::from(3)]);
         assert_eq!(res, want);
+    }
+
+    #[test]
+    fn test_init_inputs_from_inputs_mapping_errors() {
+        let mut inputs_info = HashMap::new();
+        inputs_info.insert("a".to_string(), (1, 2));
+        inputs_info.insert("b".to_string(), (3, 1));
+
+        let mut unknown_input = HashMap::new();
+        unknown_input.insert("z".to_string(), vec![U254::from(1)]);
+        let err = super::init_inputs_from_inputs_mapping(&unknown_input, &inputs_info)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid input signal z"));
+        assert!(err.contains("expected one of: a, b"));
+
+        let mut wrong_len = HashMap::new();
+        wrong_len.insert("a".to_string(), vec![U254::from(1)]);
+        let err = super::init_inputs_from_inputs_mapping(&wrong_len, &inputs_info)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid input signal a length: got 1, expected 2"));
+
+        let mut missing = HashMap::new();
+        missing.insert("a".to_string(), vec![U254::from(1), U254::from(2)]);
+        let err = super::init_inputs_from_inputs_mapping(&missing, &inputs_info)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing input signal b"));
+    }
+
+    #[test]
+    fn test_deserialize_and_flatten_inputs_error_paths() {
+        let ff = Field::new(bn254_prime);
+
+        let data = r#""1""#;
+        let err = super::deserialize_and_flatten_inputs::<U254>(data.as_bytes(), &ff)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("inputs must be an object"));
+        assert!(err.contains("got string"));
+
+        let data = r#"{"input":["1", "2", "not-a-field"]}"#;
+        let err = super::deserialize_and_flatten_inputs::<U254>(data.as_bytes(), &ff)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid field value at input[2]"));
+
+        let data = r#"{"input":[true]}"#;
+        let err = super::deserialize_and_flatten_inputs::<U254>(data.as_bytes(), &ff)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid field value at input[0]"));
+        assert!(err.contains("got boolean"));
+    }
+
+    // The same parsing and diagnostics over the BLS12-381 scalar field: values
+    // are still reduced modulo the prime and errors still carry the input path.
+    #[test]
+    fn test_deserialize_and_flatten_inputs_bls12381() {
+        let ff = Field::new(bls12381_prime);
+
+        // p + 5 as a string, -1, and a JSON number
+        let data = r#"{"input":["52435875175126190479447740508185965837690552500527637822603658699938581184518", "-1", 7]}"#;
+        let res = super::deserialize_and_flatten_inputs::<U255>(data.as_bytes(), &ff).unwrap();
+        let mut want: HashMap<String, Vec<U255>> = HashMap::new();
+        want.insert(String::from("input"), vec![
+            U255::from(5),
+            bls12381_prime - U255::from(1),
+            U255::from(7)]);
+        assert_eq!(res, want);
+
+        let data = r#"{"input":["1", "not-a-field"]}"#;
+        let err = super::deserialize_and_flatten_inputs::<U255>(data.as_bytes(), &ff)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("invalid field value at input[1]"));
+
+        let mut inputs_info = HashMap::new();
+        inputs_info.insert("a".to_string(), (1, 1));
+        inputs_info.insert("b".to_string(), (2, 1));
+        let mut missing = HashMap::new();
+        missing.insert("a".to_string(), vec![U255::from(1)]);
+        let err = super::init_inputs_from_inputs_mapping(&missing, &inputs_info)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing input signal b"));
     }
 
     #[test]
