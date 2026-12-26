@@ -1,5 +1,5 @@
-use std::io::{Cursor, Error, ErrorKind};
-use crate::field::{bn254_prime, FieldOperations, FieldOps, U254, U255, U64};
+use std::io::{Cursor, Error, ErrorKind, Read};
+use crate::field::{bls12381_prime, bn254_prime, grumpkin_prime, FieldOperations, FieldOps, U254, U255, U64};
 use crate::graph::{Node, Nodes, NodesInterface, NodesStorage, Operation, TresOperation, UnoOperation, VecNodes};
 use crate::InputSignalsInfo;
 use crate::storage::{deserialize_input_signal_info, read_message, WriteBackReader, WITNESSCALC_GRAPH_MAGIC_002, WITNESSCALC_GRAPH_MAGIC_001};
@@ -29,14 +29,47 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
         return Err(Error::other("Invalid magic"));
     };
 
-    let nodes_num = u64::from_le_bytes(bytes[idx..idx+8].try_into().unwrap());
+    let nodes_num = read_u64_le(bytes, idx, "Graph artifact missing node count")?;
     idx += 8;
 
-    let vm_ptr = u64::from_le_bytes(bytes[bytes.len() - 8..bytes.len()]
-        .try_into().unwrap());
-    let r = Cursor::new(&bytes[vm_ptr as usize..]);
+    // Layout: [magic][u64 node count][node messages][metadata][u64 metadata offset].
+    // The trailing u64 records where the metadata message begins.
+    const MISSING_METADATA_PTR: &str = "Graph artifact missing trailing metadata pointer";
+    if bytes.len() - idx < 8 {
+        return Err(Error::new(ErrorKind::UnexpectedEof, MISSING_METADATA_PTR));
+    }
+
+    let metadata_ptr_slot = bytes.len() - 8;
+    let metadata_offset = read_u64_le(bytes, metadata_ptr_slot, MISSING_METADATA_PTR)?;
+    let metadata_offset: usize = metadata_offset.try_into().map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("Metadata offset {} cannot fit usize", metadata_offset),
+        )
+    })?;
+    if metadata_offset < idx || metadata_offset > metadata_ptr_slot {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("Metadata offset {} is outside graph payload", metadata_offset),
+        ));
+    }
+
+    let metadata_bytes = checked_range(
+        bytes,
+        metadata_offset,
+        metadata_ptr_slot - metadata_offset,
+        "Graph metadata bytes are truncated",
+    )?;
+    let r = Cursor::new(metadata_bytes);
     let mut br = WriteBackReader::new(r);
     let md: crate::proto::GraphMetadata = read_message(&mut br)?;
+    let mut trailing = [0u8; 1];
+    if br.read(&mut trailing)? != 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "Graph metadata has trailing bytes",
+        ));
+    }
 
     // Files written before the prime was stored in the metadata are bn128.
     // The prime and its name were added to the format together, so a name
@@ -65,23 +98,29 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
         ErrorKind::InvalidData,
         format!("invalid prime {}", curve_name));
 
+    // The graph is untrusted: evaluation is defined only for the primes the
+    // library knows. Another modulus of a supported size (a composite one,
+    // for example) is rejected here instead of failing in field arithmetic.
     let outer_nodes: Box<dyn NodesInterface> = match prime_bits {
         64 => {
             let prime = U64::from_le_bytes(prime_le).map_err(invalid_prime)?;
+            check_supported_prime(prime, &[U64::new(GOLDILOCKS_PRIME)])?;
             Box::new(decode_nodes(
-                prime, curve_name, bytes, &mut idx, nodes_num)?)
+                prime, curve_name, bytes, idx, nodes_num, metadata_offset)?)
         }
         254 => {
             let prime = <U254 as FieldOps>::from_le_bytes(prime_le)
                 .map_err(invalid_prime)?;
+            check_supported_prime(prime, &[bn254_prime, grumpkin_prime])?;
             Box::new(decode_nodes(
-                prime, curve_name, bytes, &mut idx, nodes_num)?)
+                prime, curve_name, bytes, idx, nodes_num, metadata_offset)?)
         }
         255 => {
             let prime = <U255 as FieldOps>::from_le_bytes(prime_le)
                 .map_err(invalid_prime)?;
+            check_supported_prime(prime, &[bls12381_prime])?;
             Box::new(decode_nodes(
-                prime, curve_name, bytes, &mut idx, nodes_num)?)
+                prime, curve_name, bytes, idx, nodes_num, metadata_offset)?)
         }
         _ => {
             return Err(Error::new(
@@ -94,15 +133,24 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
 
     let witness_signals = md.witness_signals
         .iter()
-        .map(|x| *x as usize)
-        .collect::<Vec<usize>>();
+        .map(|x| usize::try_from(*x).map_err(|_| {
+            Error::new(ErrorKind::InvalidData, "Witness signal index does not fit usize")
+        }))
+        .collect::<Result<Vec<usize>, Error>>()?;
 
     let inputs_info = if bytes.starts_with(WITNESSCALC_GRAPH_MAGIC_001) {
-        InputInfo::V1(md.inputs.iter()
+        let inputs = md.inputs.iter()
             .map(|(k, v)| {
-                (k.clone(), (v.offset as usize, v.len as usize))
+                let offset = usize::try_from(v.offset).map_err(|_| {
+                    Error::new(ErrorKind::InvalidData, "Input offset does not fit usize")
+                })?;
+                let len = usize::try_from(v.len).map_err(|_| {
+                    Error::new(ErrorKind::InvalidData, "Input length does not fit usize")
+                })?;
+                Ok((k.clone(), (offset, len)))
             })
-            .collect::<InputSignalsInfo>())
+            .collect::<Result<InputSignalsInfo, Error>>()?;
+        InputInfo::V1(inputs)
     } else if bytes.starts_with(WITNESSCALC_GRAPH_MAGIC_002) {
         let (input_info, types) = deserialize_input_signal_info(&md.input_signal_info)?;
         InputInfo::V2 { input_info, types }
@@ -113,20 +161,116 @@ pub fn deserialize_witnesscalc_graph_from_bytes(
     Ok((outer_nodes, witness_signals, inputs_info))
 }
 
-// Decodes `nodes_num` length-prefixed Node messages starting at `bytes[*idx]`
-// into a new graph over the field defined by `prime`. `idx` is advanced past
-// the decoded nodes.
+const GOLDILOCKS_PRIME: u64 = 18446744069414584321;
+
+// Returns an error unless `prime` is one of the `supported` primes.
+fn check_supported_prime<T: FieldOps>(
+    prime: T, supported: &[T]) -> Result<(), Error> {
+
+    if supported.contains(&prime) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("Unsupported graph prime {}", prime)))
+    }
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize, context: &str) -> Result<u64, Error> {
+    let bytes = checked_range(bytes, offset, 8, context)?;
+    let mut buf = [0u8; 8];
+    buf.copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(buf))
+}
+
+fn checked_range<'a>(
+    bytes: &'a [u8],
+    offset: usize,
+    len: usize,
+    context: &str,
+) -> Result<&'a [u8], Error> {
+    let end = offset.checked_add(len).ok_or_else(|| {
+        Error::new(ErrorKind::InvalidData, "Byte range length overflows usize")
+    })?;
+    bytes.get(offset..end).ok_or_else(|| Error::new(ErrorKind::UnexpectedEof, context))
+}
+
+fn decode_graph_nodes<T: FieldOps + 'static, NS: NodesStorage + 'static>(
+    bytes: &[u8],
+    mut idx: usize,
+    nodes_num: u64,
+    metadata_offset: usize,
+    nodes: &mut Nodes<T, NS>,
+) -> Result<(), Error> {
+    for _ in 0..nodes_num {
+        if idx > metadata_offset {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Node cursor moved past metadata offset",
+            ));
+        }
+
+        let (msg_len, int_len) = decode_varint_u32(&bytes[idx..metadata_offset])?;
+        idx += int_len;
+        let msg_len = msg_len as usize;
+        let msg_end = idx.checked_add(msg_len).ok_or_else(|| {
+            Error::new(ErrorKind::InvalidData, "Node length overflows usize")
+        })?;
+        // Nodes sit before the metadata, so msg_end must stay within it. A node
+        // that runs past the whole artifact is truncation (UnexpectedEof); one
+        // that fits the buffer but spills into the metadata is malformed
+        // (InvalidData).
+        if msg_end > bytes.len() {
+            return Err(Error::new(
+                ErrorKind::UnexpectedEof,
+                "Node length extends past graph artifact",
+            ));
+        }
+        if msg_end > metadata_offset {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Node length extends past metadata offset",
+            ));
+        }
+
+        let node_bytes = checked_range(
+            bytes,
+            idx,
+            msg_len,
+            "Node bytes are truncated",
+        )?;
+        let nodes_before = nodes.len();
+        decode_node(node_bytes, nodes)?;
+        if nodes.len() != nodes_before + 1 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "Decoded node record did not produce exactly one graph node",
+            ));
+        }
+        idx = msg_end;
+    }
+
+    if idx != metadata_offset {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Decoded node bytes ended at {} but metadata starts at {}",
+                idx, metadata_offset),
+        ));
+    }
+
+    Ok(())
+}
+
+// Decodes `nodes_num` length-prefixed Node messages starting at `bytes[idx]`
+// into a new graph over the field defined by `prime`. The nodes must end
+// exactly at `metadata_offset`.
 fn decode_nodes<T: FieldOps + 'static>(
-    prime: T, curve_name: &str, bytes: &[u8], idx: &mut usize,
-    nodes_num: u64) -> Result<Nodes<T, VecNodes>, Error> {
+    prime: T, curve_name: &str, bytes: &[u8], idx: usize, nodes_num: u64,
+    metadata_offset: usize) -> Result<Nodes<T, VecNodes>, Error> {
 
     let mut nodes = Nodes::new(prime, curve_name, VecNodes::new());
-    for _ in 0..nodes_num {
-        let (msg_len, int_len) = decode_varint_u32(&bytes[*idx..])?;
-        *idx += int_len;
-        decode_node(&bytes[*idx..*idx+msg_len as usize], &mut nodes)?;
-        *idx += msg_len as usize;
-    }
+    decode_graph_nodes(bytes, idx, nodes_num, metadata_offset, &mut nodes)?;
     Ok(nodes)
 }
 
@@ -195,9 +339,10 @@ pub fn decode_node<T: FieldOps + 'static, NS: NodesStorage + 'static>(
         3 => decode_uno_op_node(bytes, nodes),
         4 => decode_duo_op_node(bytes, nodes),
         5 => decode_tres_op_node(bytes, nodes),
-        _ => {
-            panic!("found unknown node")
-        }
+        _ => Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("Found unknown node field number {}", field_number),
+        )),
     }
 }
 
@@ -510,7 +655,13 @@ fn decode_constant_node<T: FieldOps + 'static, NS: NodesStorage + 'static>(
 fn read_tag(bytes: &[u8]) -> Result<(u32, WireType, usize), Error> {
     let (tag, consumed) = decode_varint_u32(bytes)?;
     let field_number = tag >> 3;
-    let wire_type = TryFrom::<u8>::try_from((tag & 0x7) as u8).unwrap();
+    let wire_type = (tag & 0x7) as u8;
+    let wire_type = WireType::try_from(wire_type).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!("Invalid protobuf wire type {}", wire_type),
+        )
+    })?;
     Ok((field_number, wire_type, consumed))
 }
 

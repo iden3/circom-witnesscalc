@@ -279,6 +279,10 @@ pub const bn254_prime: U254 = uint!(21888242871839275222246405745257275088548364
 /// `--prime bls12381`).
 pub const bls12381_prime: U255 = uint!(52435875175126190479447740508185965837690552500527637822603658699938581184513_U255);
 
+// Grumpkin scalar field modulus (equal to the BN254 base field modulus), the
+// prime circom uses for `-p grumpkin`.
+pub const grumpkin_prime: U254 = uint!(21888242871839275222246405745257275088696311157297823662689037894645226208583_U254);
+
 // Implements FieldOps for a `ruint::Uint` whose width is exactly the bit
 // length of the primes it is used with. The width matters: `Field::shl` and
 // `Field::shr` rely on `<<` dropping the bits above the prime's bit length,
